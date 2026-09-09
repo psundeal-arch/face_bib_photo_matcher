@@ -25,6 +25,20 @@
         {% endif %}
       </div>
 
+      {% if person_count > 0 %}
+      <div class="fav-bar" id="favBar" hidden>
+        <div class="fav-bar-lead">
+          <span class="fav-bar-title"><span class="people-fav-star">&#9733;</span> Favorites <span id="favCount">0</span></span>
+          <span class="fav-bar-note">kept in this browser only</span>
+        </div>
+        <div class="fav-bar-items" id="favItems"></div>
+        <div class="fav-bar-actions">
+          <button type="button" id="favToggle" class="fav-bar-btn" aria-pressed="false">Show only these</button>
+          <button type="button" id="favClear" class="fav-bar-btn is-quiet">Clear</button>
+        </div>
+      </div>
+      {% endif %}
+
       {% if person_count == 0 %}
       <p class="people-empty">No people index available for this race yet.</p>
       {% else %}
@@ -34,17 +48,24 @@
           class="person-card"
           href="person?race_label={{ race_label | urlencode }}&amp;pid={{ p.pid | urlencode }}"
           data-bib="{{ p.bib.number if p.bib else '' }}"
+          data-pid="{{ p.pid }}"
         >
           <div class="person-frame">
+            <button
+              type="button"
+              class="person-fav"
+              aria-label="Save to favorites"
+              aria-pressed="false"
+            >&#9733;</button>
             {% if p.representative.face_box %}
-            <div class="person-face-crop">
-              <img
-                src="{{ p.representative.face_box.src }}"
-                alt="Person {{ loop.index }}"
-                loading="lazy"
-                style="width: {{ p.representative.face_box.width_pct }}%; left: {{ p.representative.face_box.left_pct }}%; top: {{ p.representative.face_box.top_pct }}%;"
-              />
-            </div>
+            <img
+              src="face-crop?race_label={{ race_label | urlencode }}&amp;pid={{ p.pid | urlencode }}"
+              alt="Person {{ loop.index }}"
+              class="person-image"
+              loading="lazy"
+              decoding="async"
+              onerror="this.classList.add('is-broken')"
+            />
             {% else %}
             <img
               src="{{ p.representative.face_preview_url or p.representative.preview_url }}"
@@ -78,18 +99,148 @@
         var countEl = document.getElementById("bibSearchCount");
         if (!input) return;
         var cards = Array.from(document.querySelectorAll(".person-card"));
+        var favToggle = document.getElementById("favToggle");
+        var favCountEl = document.getElementById("favCount");
+        var favBar = document.getElementById("favBar");
+        var favItems = document.getElementById("favItems");
+        var favClear = document.getElementById("favClear");
+        var STORE_KEY = "fbpm:favorites";
+
+        var cardByPid = new Map();
+        cards.forEach(function (c) {
+          cardByPid.set(c.getAttribute("data-pid"), c);
+        });
+
+        // Favorites live only in this browser; nothing is sent to the server.
+        // Storage can be unavailable (private mode, blocked cookies) — degrade
+        // to an in-memory set rather than breaking the gallery.
+        var favorites = new Set();
+        try {
+          var saved = JSON.parse(window.localStorage.getItem(STORE_KEY) || "[]");
+          if (Array.isArray(saved)) favorites = new Set(saved);
+        } catch (_err) {}
+
+        function persist() {
+          try {
+            window.localStorage.setItem(STORE_KEY, JSON.stringify(Array.from(favorites)));
+          } catch (_err) {}
+        }
+
+        var favOnly = false;
+
         function apply() {
           var q = input.value.trim();
           var shown = 0;
           cards.forEach(function (c) {
             var bib = c.getAttribute("data-bib") || "";
-            var ok = !q || bib.indexOf(q) === 0;
+            var isFav = favorites.has(c.getAttribute("data-pid"));
+            var ok = (!q || bib.indexOf(q) === 0) && (!favOnly || isFav);
             c.hidden = !ok;
             if (ok) shown++;
           });
-          countEl.textContent = q ? shown + " match" + (shown === 1 ? "" : "es") : "";
+          favCountEl.textContent = String(favorites.size);
+          if (q || favOnly) {
+            countEl.textContent = shown + " match" + (shown === 1 ? "" : "es");
+          } else {
+            countEl.textContent = "";
+          }
         }
+
+        function paint(card) {
+          var on = favorites.has(card.getAttribute("data-pid"));
+          var btn = card.querySelector(".person-fav");
+          if (!btn) return;
+          btn.classList.toggle("is-on", on);
+          btn.setAttribute("aria-pressed", on ? "true" : "false");
+          btn.setAttribute("aria-label", on ? "Remove from favorites" : "Save to favorites");
+        }
+
+        function makeChip(pid) {
+          var card = cardByPid.get(pid);
+          if (!card) return null; // favourited on another race's page
+          var chip = document.createElement("div");
+          chip.className = "fav-chip";
+
+          var link = document.createElement("a");
+          link.className = "fav-chip-link";
+          link.href = card.getAttribute("href");
+          var thumb = card.querySelector(".person-image");
+          if (thumb) {
+            var img = document.createElement("img");
+            img.src = thumb.getAttribute("src"); // already cached by the grid
+            img.alt = "";
+            link.appendChild(img);
+          }
+          var bib = card.getAttribute("data-bib");
+          var label = document.createElement("span");
+          label.textContent = bib ? "#" + bib : "no bib";
+          if (!bib) label.className = "is-muted";
+          link.appendChild(label);
+          chip.appendChild(link);
+
+          var remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "fav-chip-x";
+          remove.setAttribute("aria-label", "Remove " + (bib ? "#" + bib : "person") + " from favorites");
+          remove.textContent = "×";
+          remove.addEventListener("click", function () {
+            toggleFavorite(pid);
+          });
+          chip.appendChild(remove);
+          return chip;
+        }
+
+        function renderBar() {
+          favBar.hidden = favorites.size === 0;
+          favItems.textContent = "";
+          favorites.forEach(function (pid) {
+            var chip = makeChip(pid);
+            if (chip) favItems.appendChild(chip);
+          });
+        }
+
+        function toggleFavorite(pid) {
+          if (favorites.has(pid)) favorites.delete(pid);
+          else favorites.add(pid);
+          persist();
+          var card = cardByPid.get(pid);
+          if (card) paint(card);
+          renderBar();
+          apply();
+        }
+
+        cards.forEach(function (card) {
+          paint(card);
+          var btn = card.querySelector(".person-fav");
+          if (!btn) return;
+          btn.addEventListener("click", function (event) {
+            event.preventDefault(); // the card is a link; starring must not navigate
+            event.stopPropagation();
+            toggleFavorite(card.getAttribute("data-pid"));
+          });
+        });
+
+        favToggle.addEventListener("click", function () {
+          favOnly = !favOnly;
+          favToggle.classList.toggle("is-on", favOnly);
+          favToggle.setAttribute("aria-pressed", favOnly ? "true" : "false");
+          apply();
+        });
+
+        favClear.addEventListener("click", function () {
+          favorites.clear();
+          persist();
+          favOnly = false;
+          favToggle.classList.remove("is-on");
+          favToggle.setAttribute("aria-pressed", "false");
+          cards.forEach(paint);
+          renderBar();
+          apply();
+        });
+
         input.addEventListener("input", apply);
+        renderBar();
+        apply();
       })();
     </script>
   </body>

@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
@@ -39,6 +40,19 @@ REPO_ROOT = APP_DIR.parent.parent
 DEFAULT_REPORTS_DIR = REPO_ROOT / "reports"
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config.yaml"
 STATIC_IMAGES_DIR = APP_DIR / "static" / "images"
+
+# Gallery tiles render a face crop cut from the full photo. Serving the crop
+# instead of the photo takes each tile from ~1.2MB to ~15KB.
+FACE_CROP_CACHE_DIR = Path(tempfile.gettempdir()) / "fbpm_face_crops"
+FACE_CROP_PX = 320  # tile is ~166 CSS px; 320 stays sharp at 2x DPR
+FACE_CROP_JPEG_QUALITY = 82
+_face_crop_locks: Dict[str, threading.Lock] = {}
+_face_crop_locks_guard = threading.Lock()
+# Neighbours in a group photo share a source image; keep a few decoded around so
+# a burst of tiles from one photo downloads it once.
+_source_bytes_cache: "OrderedDict[str, bytes]" = OrderedDict()
+_source_bytes_cache_guard = threading.Lock()
+SOURCE_CACHE_MAX = 24
 
 app = Flask(__name__, template_folder=str(APP_DIR / "templates"), static_folder=str(APP_DIR / "static"))
 
@@ -865,6 +879,120 @@ def cover_page() -> Any:
         race_options=race_options,
         default_race=default_race,
     )
+
+
+def _face_crop_square(face_box: Dict[str, Any], img_w: int) -> tuple[float, float, float]:
+    """Recover the square crop in source pixels from the stored CSS box.
+
+    Inverse of build_person_index._css_face_box: `width_pct` says how many times
+    the crop square fits across the image, and the offsets say where it starts.
+    """
+    width_pct = float(face_box["width_pct"])
+    side = img_w * 100.0 / width_pct
+    left = -float(face_box["left_pct"]) / 100.0 * side
+    top = -float(face_box["top_pct"]) / 100.0 * side
+    return left, top, side
+
+
+def _render_face_crop(image: "np.ndarray", left: float, top: float, side: float) -> Optional[bytes]:
+    """Cut the square (padding where it runs off the photo) and encode a JPEG."""
+    height, width = image.shape[:2]
+    size = int(round(side))
+    if size < 8 or size > 8192:
+        return None
+    x0, y0 = int(round(left)), int(round(top))
+    ix0, iy0 = max(0, x0), max(0, y0)
+    ix1, iy1 = min(width, x0 + size), min(height, y0 + size)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return None
+    canvas = np.zeros((size, size, 3), dtype=np.uint8)
+    canvas[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = image[iy0:iy1, ix0:ix1]
+    interp = cv2.INTER_AREA if size >= FACE_CROP_PX else cv2.INTER_CUBIC
+    resized = cv2.resize(canvas, (FACE_CROP_PX, FACE_CROP_PX), interpolation=interp)
+    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), FACE_CROP_JPEG_QUALITY])
+    return bytes(buf) if ok else None
+
+
+def _source_image_bytes(url: str) -> bytes:
+    with _source_bytes_cache_guard:
+        hit = _source_bytes_cache.get(url)
+        if hit is not None:
+            _source_bytes_cache.move_to_end(url)
+            return hit
+    data = download_url_bytes(url, timeout_seconds=30)
+    with _source_bytes_cache_guard:
+        _source_bytes_cache[url] = data
+        _source_bytes_cache.move_to_end(url)
+        while len(_source_bytes_cache) > SOURCE_CACHE_MAX:
+            _source_bytes_cache.popitem(last=False)
+    return data
+
+
+def _face_crop_lock(key: str) -> threading.Lock:
+    with _face_crop_locks_guard:
+        lock = _face_crop_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _face_crop_locks[key] = lock
+        return lock
+
+
+def build_face_crop(face_box: Dict[str, Any]) -> Optional[bytes]:
+    src = face_box.get("src")
+    if not isinstance(src, str) or not src.startswith("https://"):
+        return None
+    raw = _source_image_bytes(src)
+    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        return None
+    left, top, side = _face_crop_square(face_box, image.shape[1])
+    return _render_face_crop(image, left, top, side)
+
+
+def face_crop_cache_path(face_box: Dict[str, Any]) -> Path:
+    """Cache location for a crop. Keyed on geometry so a rebuilt index misses."""
+    key = hashlib.sha256(
+        "|".join(
+            str(face_box.get(k)) for k in ("src", "width_pct", "left_pct", "top_pct")
+        ).encode("utf-8")
+    ).hexdigest()
+    return FACE_CROP_CACHE_DIR / f"{key}.jpg"
+
+
+def write_face_crop_cache(path: Path, payload: bytes) -> None:
+    FACE_CROP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    tmp.write_bytes(payload)
+    tmp.replace(path)  # atomic: readers never see a partial file
+
+
+@app.get("/face-crop")
+def face_crop() -> Any:
+    """Serve a person's face as a small square JPEG, cached on disk."""
+    selected_race = (request.args.get("race_label") or "").strip()
+    pid = (request.args.get("pid") or "").strip()
+    person, _ = find_race_person(selected_race, pid)
+    if person is None:
+        return ("not found", 404)
+    face_box = (person.get("representative") or {}).get("face_box")
+    if not isinstance(face_box, dict):
+        return ("no crop for this person", 404)
+
+    cache_file = face_crop_cache_path(face_box)
+    if not cache_file.exists():
+        with _face_crop_lock(cache_file.name):
+            if not cache_file.exists():  # another thread may have won the race
+                try:
+                    payload = build_face_crop(face_box)
+                except Exception:
+                    payload = None
+                if payload is None:
+                    return ("crop unavailable", 502)
+                write_face_crop_cache(cache_file, payload)
+
+    response = send_file(cache_file, mimetype="image/jpeg", conditional=True)
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
 
 
 @app.get("/persons")
