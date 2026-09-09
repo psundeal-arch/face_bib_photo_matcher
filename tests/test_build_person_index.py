@@ -127,6 +127,120 @@ class TestStablePersonIds(unittest.TestCase):
 
 
 
+class TestMinFaceSize(unittest.TestCase):
+    """Faces too small to identify must not enter clustering.
+
+    Their embeddings wash out and sit close to every other blurred face, which
+    fused unrelated runners into one 1257-photo "person".
+    """
+
+    def _report(self, *widths):
+        return {
+            "images": [
+                {
+                    "status": "ok",
+                    "source_url": "https://x/p.jpg",
+                    "file_name": "p.jpg",
+                    "width": 933,
+                    "height": 1400,
+                    "faces": [
+                        {
+                            "embedding": [1.0, 0.0],
+                            "det_score": 0.9,
+                            "bbox": [0, 0, w, w],
+                        }
+                        for w in widths
+                    ],
+                }
+            ]
+        }
+
+    def test_small_faces_are_dropped(self) -> None:
+        faces = bpi.collect_faces(self._report(29, 80), det_min=0.6, min_face_px=40)
+        self.assertEqual(len(faces), 1)
+        self.assertEqual(faces[0]["bbox"][2], 80)
+
+    def test_zero_disables_the_check(self) -> None:
+        faces = bpi.collect_faces(self._report(29, 80), det_min=0.6, min_face_px=0)
+        self.assertEqual(len(faces), 2)
+
+    def test_report_without_bbox_keeps_every_face(self) -> None:
+        report = self._report(29)
+        del report["images"][0]["faces"][0]["bbox"]
+        faces = bpi.collect_faces(report, det_min=0.6, min_face_px=40)
+        self.assertEqual(len(faces), 1)  # older report: size unknown, not dropped
+
+
+class TestMergeClustersByBib(unittest.TestCase):
+    """A shared bib lowers the face bar; it must never remove it.
+
+    Bibs get misread and an OCR crop can catch a neighbour's number, so merging
+    on the bib alone would fuse different people.
+    """
+
+    def _face(self, emb, url, bib):
+        return {
+            "embedding": np.asarray(emb, dtype=np.float32),
+            "det_score": 0.9,
+            "source_url": url,
+            "image_name": "x.jpg",
+            "image_bibs": [],
+            "near_bibs": [{"number": bib, "confidence": 0.9}] if bib else [],
+            "face_hash": url,
+        }
+
+    def _run(self, faces, labels):
+        emb = np.vstack([f["embedding"] for f in faces])
+        return bpi.merge_clusters_by_bib(faces, np.array(labels), emb)
+
+    def test_same_bib_and_similar_faces_merge(self) -> None:
+        # Two clusters 0.6 apart: below the 0.65 clustering bar, above the 0.45 merge bar.
+        a, b = [1.0, 0.0], [0.6, 0.8]
+        faces = [
+            self._face(a, "https://x/1", "682"), self._face(a, "https://x/2", "682"),
+            self._face(b, "https://x/3", "682"), self._face(b, "https://x/4", "682"),
+        ]
+        labels, merges = self._run(faces, [0, 0, 1, 1])
+        self.assertEqual(merges, 1)
+        self.assertEqual(len(set(labels)), 1)
+
+    def test_same_bib_but_unrelated_faces_stay_apart(self) -> None:
+        # Orthogonal faces: the shared number must be a misread, not one person.
+        a, b = [1.0, 0.0], [0.0, 1.0]
+        faces = [
+            self._face(a, "https://x/1", "00"), self._face(a, "https://x/2", "00"),
+            self._face(b, "https://x/3", "00"), self._face(b, "https://x/4", "00"),
+        ]
+        labels, merges = self._run(faces, [0, 0, 1, 1])
+        self.assertEqual(merges, 0)
+        self.assertEqual(len(set(labels)), 2)
+
+    def test_single_photo_support_is_not_enough(self) -> None:
+        # Read in one photo each: too weak to justify merging even when alike.
+        a, b = [1.0, 0.0], [0.6, 0.8]
+        faces = [
+            self._face(a, "https://x/1", "682"), self._face(a, "https://x/2", None),
+            self._face(b, "https://x/3", "682"), self._face(b, "https://x/4", None),
+        ]
+        labels, merges = self._run(faces, [0, 0, 1, 1])
+        self.assertEqual(merges, 0)
+
+    def test_different_bibs_never_merge(self) -> None:
+        a, b = [1.0, 0.0], [0.99, 0.14]  # very alike, but different numbers
+        faces = [
+            self._face(a, "https://x/1", "682"), self._face(a, "https://x/2", "682"),
+            self._face(b, "https://x/3", "683"), self._face(b, "https://x/4", "683"),
+        ]
+        labels, merges = self._run(faces, [0, 0, 1, 1])
+        self.assertEqual(merges, 0)
+
+    def test_noise_labels_are_left_alone(self) -> None:
+        faces = [self._face([1.0, 0.0], "https://x/1", "682")]
+        labels, merges = self._run(faces, [-1])
+        self.assertEqual(merges, 0)
+        self.assertEqual(list(labels), [-1])
+
+
 class TestPhotoUrls(unittest.TestCase):
     def test_google_urls_get_suffixes(self) -> None:
         import photo_urls as pu

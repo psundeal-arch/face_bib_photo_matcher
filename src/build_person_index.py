@@ -29,6 +29,18 @@ DEFAULT_DET_MIN = 0.6
 # (at 0.50 the Redmond album collapsed 1101 of 3005 photos into a single "person").
 DEFAULT_COSINE_MIN = 0.65  # two faces are neighbors when cosine similarity >= this
 DEFAULT_MIN_SAMPLES = 3
+# Rejoining two clusters that share a bib: random cluster pairs sit at 0.02
+# median similarity (0.26 at p99), same-bib pairs at 0.50, so 0.45 separates
+# them with a ~0.15% chance of fusing unrelated people.
+DEFAULT_BIB_MERGE_SIMILARITY = 0.45
+DEFAULT_BIB_MERGE_SUPPORT = 2
+# A face this narrow carries no usable identity: the embedding washes out and
+# sits close to every other blurred face, so admitting them fused unrelated
+# runners into a single 1257-photo "person" (median face width there: 29px).
+# 40px was not enough — the largest cluster was still six different people at
+# 44-52px. At 60px the largest cluster drops to ~44 photos, a plausible single
+# runner. This trades photo coverage for not inventing people.
+DEFAULT_MIN_FACE_PX = 60
 PREVIEW_SUFFIX = "=w800-h560-no"
 DOWNLOAD_SUFFIX = "=d"
 # Detection sample width for locating a face box; bbox is stored as fractions so
@@ -46,8 +58,15 @@ def _download_url(source_url: str) -> str:
     return photo_download_url(source_url)
 
 
-def collect_faces(report: Dict[str, Any], det_min: float) -> List[Dict[str, Any]]:
-    """Flatten report images into face records that pass the quality filter."""
+def collect_faces(
+    report: Dict[str, Any], det_min: float, min_face_px: int = DEFAULT_MIN_FACE_PX
+) -> List[Dict[str, Any]]:
+    """Flatten report images into face records that pass the quality filter.
+
+    det_score says "this is a face", not "this face is identifiable"; the size
+    check is what keeps unrecognisable faces out (see DEFAULT_MIN_FACE_PX).
+    Reports without stored bboxes skip the size check.
+    """
     faces: List[Dict[str, Any]] = []
     images = report.get("images", [])
     if not isinstance(images, list):
@@ -74,6 +93,9 @@ def collect_faces(report: Dict[str, Any], det_min: float) -> List[Dict[str, Any]
                 continue
             if not isinstance(det_score, (int, float)) or float(det_score) < det_min:
                 continue
+            bbox = face.get("bbox")
+            if bbox and min_face_px > 0 and (float(bbox[2]) - float(bbox[0])) < min_face_px:
+                continue
             near_bibs = face.get("bib_numbers_near_face", [])
             faces.append(
                 {
@@ -86,7 +108,7 @@ def collect_faces(report: Dict[str, Any], det_min: float) -> List[Dict[str, Any]
                     "near_bibs": near_bibs if isinstance(near_bibs, list) else [],
                     # Absent in reports scanned before bbox was persisted; the
                     # crop pass falls back to re-detecting when these are None.
-                    "bbox": face.get("bbox"),
+                    "bbox": bbox,
                     "image_width": image_w,
                     "image_height": image_h,
                     # Seeds a stable person_id (see build_persons).
@@ -176,6 +198,79 @@ def dbscan_cosine(
                         stack.append(v)
         cluster_id += 1
     return labels
+
+
+def merge_clusters_by_bib(
+    faces: List[Dict[str, Any]],
+    labels: np.ndarray,
+    embeddings: np.ndarray,
+    min_similarity: float = DEFAULT_BIB_MERGE_SIMILARITY,
+    min_support: int = DEFAULT_BIB_MERGE_SUPPORT,
+) -> Tuple[np.ndarray, int]:
+    """Rejoin clusters that a pose or lighting change split apart.
+
+    DBSCAN groups on appearance alone, so one runner shot from the front and
+    from the side can end up as two people who each vote the same bib. Merging
+    on a shared bib alone would fuse genuinely different people whenever a
+    number is misread or an OCR crop catches a neighbour's bib, so the bib only
+    lowers the face bar to `min_similarity` rather than removing it, and both
+    sides must have read the number in `min_support` distinct photos.
+
+    Returns (labels, merges_applied); `labels` is a relabelled copy.
+    """
+    if labels.size == 0:
+        return labels, 0
+
+    norm = embeddings / (np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-12)
+    members: Dict[int, List[int]] = {}
+    for i, label in enumerate(labels):
+        if label >= 0:
+            members.setdefault(int(label), []).append(i)
+
+    centroids: Dict[int, np.ndarray] = {}
+    voted: Dict[int, Tuple[str, int]] = {}
+    for cid, idx in members.items():
+        centroid = norm[idx].mean(axis=0)
+        centroids[cid] = centroid / (np.linalg.norm(centroid) + 1e-12)
+        best, _ = _vote_bib([faces[i] for i in idx])
+        if best and int(best["support"]) >= min_support:
+            voted[cid] = (str(best["number"]), int(best["support"]))
+
+    by_number: Dict[str, List[int]] = {}
+    for cid, (number, _support) in voted.items():
+        by_number.setdefault(number, []).append(cid)
+
+    parent: Dict[int, int] = {cid: cid for cid in members}
+
+    def find(cid: int) -> int:
+        while parent[cid] != cid:
+            parent[cid] = parent[parent[cid]]
+            cid = parent[cid]
+        return cid
+
+    merges = 0
+    for number, cids in by_number.items():
+        if len(cids) < 2:
+            continue
+        for a_pos in range(len(cids)):
+            for b_pos in range(a_pos + 1, len(cids)):
+                a, b = cids[a_pos], cids[b_pos]
+                ra, rb = find(a), find(b)
+                if ra == rb:
+                    continue
+                if float(centroids[a] @ centroids[b]) < min_similarity:
+                    continue
+                parent[rb] = ra
+                merges += 1
+
+    if not merges:
+        return labels, 0
+
+    out = labels.copy()
+    for i, label in enumerate(labels):
+        if label >= 0:
+            out[i] = find(int(label))
+    return out, merges
 
 
 def _top_bibs(bib_lists: Iterable[List[Any]], limit: int = 3) -> List[Dict[str, Any]]:
@@ -439,13 +534,18 @@ def build_person_index(
     min_samples: int,
     face_crops: bool = False,
     provider_mode: str = "auto",
+    bib_merge: bool = True,
+    min_face_px: int = DEFAULT_MIN_FACE_PX,
 ) -> Dict[str, Any]:
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    faces = collect_faces(report, det_min=det_min)
+    faces = collect_faces(report, det_min=det_min, min_face_px=min_face_px)
 
+    bib_merges = 0
     if faces:
         embeddings = np.vstack([f["embedding"] for f in faces])
         labels = dbscan_cosine(embeddings, cosine_min=cosine_min, min_samples=min_samples)
+        if bib_merge:
+            labels, bib_merges = merge_clusters_by_bib(faces, labels, embeddings)
     else:
         labels = np.empty(0, dtype=np.int64)
 
@@ -474,12 +574,15 @@ def build_person_index(
             "min_samples": min_samples,
             "method": "dbscan_cosine",
             "face_crops": bool(face_crops),
+            "bib_merge": bool(bib_merge),
+            "min_face_px": min_face_px,
         },
         "person_count": len(persons),
         "faces_considered": len(faces),
         "faces_clustered": clustered,
         "faces_noise": noise,
         "face_crops_resolved": crops_resolved,
+        "bib_merges": bib_merges,
         "persons": persons,
     }
 
@@ -491,6 +594,8 @@ def build_merged_index(
     min_samples: int,
     face_crops: bool = False,
     provider_mode: str = "auto",
+    bib_merge: bool = True,
+    min_face_px: int = DEFAULT_MIN_FACE_PX,
 ) -> Dict[str, Any]:
     """Cluster every report together so one person spans albums.
 
@@ -503,7 +608,7 @@ def build_merged_index(
     sources: List[Dict[str, Any]] = []
     for report_path in report_files:
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        found = collect_faces(report, det_min=det_min)
+        found = collect_faces(report, det_min=det_min, min_face_px=min_face_px)
         faces.extend(found)
         album = report.get("album", {}) if isinstance(report.get("album"), dict) else {}
         sources.append(
@@ -517,10 +622,14 @@ def build_merged_index(
         del report
         print(f"  {report_path.name}: {len(found)} faces", flush=True)
 
+    bib_merges = 0
     if faces:
         embeddings = np.vstack([f["embedding"] for f in faces])
         print(f"  clustering {len(faces)} faces…", flush=True)
         labels = dbscan_cosine(embeddings, cosine_min=cosine_min, min_samples=min_samples)
+        if bib_merge:
+            labels, bib_merges = merge_clusters_by_bib(faces, labels, embeddings)
+            print(f"  bib merges: {bib_merges}", flush=True)
     else:
         labels = np.empty(0, dtype=np.int64)
 
@@ -547,6 +656,8 @@ def build_merged_index(
             "min_samples": min_samples,
             "method": "dbscan_cosine",
             "face_crops": bool(face_crops),
+            "bib_merge": bool(bib_merge),
+            "min_face_px": min_face_px,
             "merged": True,
         },
         "person_count": len(persons),
@@ -554,6 +665,7 @@ def build_merged_index(
         "faces_clustered": clustered,
         "faces_noise": noise,
         "face_crops_resolved": crops_resolved,
+        "bib_merges": bib_merges,
         "persons": persons,
     }
 
@@ -570,6 +682,8 @@ def run(
     face_crops: bool = False,
     provider_mode: str = "auto",
     merge_out: Optional[Path] = None,
+    bib_merge: bool = True,
+    min_face_px: int = DEFAULT_MIN_FACE_PX,
 ) -> int:
     report_files: List[Path] = []
     for path in paths:
@@ -594,6 +708,8 @@ def run(
             min_samples=min_samples,
             face_crops=face_crops,
             provider_mode=provider_mode,
+            bib_merge=bib_merge,
+            min_face_px=min_face_px,
         )
         merge_out.parent.mkdir(parents=True, exist_ok=True)
         tmp = merge_out.with_suffix(".tmp")
@@ -615,6 +731,8 @@ def run(
                 min_samples=min_samples,
                 face_crops=face_crops,
                 provider_mode=provider_mode,
+                bib_merge=bib_merge,
+                min_face_px=min_face_px,
             )
         except Exception as exc:
             print(f"ERROR: failed to process {report_path.name}: {exc}")
@@ -649,6 +767,17 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         help="InsightFace execution provider for the face-crop pass (default: auto)",
     )
     parser.add_argument(
+        "--min-face-px",
+        type=int,
+        default=DEFAULT_MIN_FACE_PX,
+        help="Ignore faces narrower than this; they carry no usable identity (0 disables)",
+    )
+    parser.add_argument(
+        "--no-bib-merge",
+        action="store_true",
+        help="Do not rejoin clusters that share a confirmed bib and look alike",
+    )
+    parser.add_argument(
         "--merge-out",
         default=None,
         help=(
@@ -669,6 +798,8 @@ def main() -> int:
         face_crops=args.face_crops,
         provider_mode=args.provider,
         merge_out=Path(args.merge_out) if args.merge_out else None,
+        bib_merge=not args.no_bib_merge,
+        min_face_px=args.min_face_px,
     )
 
 
