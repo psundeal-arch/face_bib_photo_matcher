@@ -593,6 +593,20 @@ pre {
   gap: 8px;
 }
 
+.fav-bar-group {
+  display: flex;
+  gap: 8px;
+}
+
+/* A selection opened from someone else's link reads blue, not the saved-gold. */
+.fav-bar.is-shared {
+  border-color: rgba(120, 170, 255, 0.4);
+}
+
+.fav-bar.is-shared .people-fav-star {
+  color: #7aa8ff;
+}
+
 .fav-bar-btn {
   padding: 7px 12px;
   border-radius: 999px;

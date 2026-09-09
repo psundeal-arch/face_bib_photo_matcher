@@ -28,13 +28,20 @@
       {% if person_count > 0 %}
       <div class="fav-bar" id="favBar" hidden>
         <div class="fav-bar-lead">
-          <span class="fav-bar-title"><span class="people-fav-star">&#9733;</span> Favorites <span id="favCount">0</span></span>
-          <span class="fav-bar-note">kept in this browser only</span>
+          <span class="fav-bar-title"><span class="people-fav-star">&#9733;</span> <span id="favLabel">Favorites</span> <span id="favCount">0</span></span>
+          <span class="fav-bar-note" id="favNote">kept in this browser only</span>
         </div>
         <div class="fav-bar-items" id="favItems"></div>
         <div class="fav-bar-actions">
-          <button type="button" id="favToggle" class="fav-bar-btn" aria-pressed="false">Show only these</button>
-          <button type="button" id="favClear" class="fav-bar-btn is-quiet">Clear</button>
+          <div class="fav-bar-group" id="favOwnActions">
+            <button type="button" id="favToggle" class="fav-bar-btn" aria-pressed="false">Show only these</button>
+            <button type="button" id="favShare" class="fav-bar-btn">Share</button>
+            <button type="button" id="favClear" class="fav-bar-btn is-quiet">Clear</button>
+          </div>
+          <div class="fav-bar-group" id="favSharedActions" hidden>
+            <button type="button" id="favAdopt" class="fav-bar-btn">Save to my favorites</button>
+            <button type="button" id="favExit" class="fav-bar-btn is-quiet">Exit</button>
+          </div>
         </div>
       </div>
       {% endif %}
@@ -106,10 +113,60 @@
         var favClear = document.getElementById("favClear");
         var STORE_KEY = "fbpm:favorites";
 
+        var favShare = document.getElementById("favShare");
+        var favAdopt = document.getElementById("favAdopt");
+        var favExit = document.getElementById("favExit");
+        var favLabel = document.getElementById("favLabel");
+        var favNote = document.getElementById("favNote");
+        var favOwnActions = document.getElementById("favOwnActions");
+        var favSharedActions = document.getElementById("favSharedActions");
+
         var cardByPid = new Map();
         cards.forEach(function (c) {
           cardByPid.set(c.getAttribute("data-pid"), c);
         });
+
+        // A share link carries the picks in the URL itself — nothing is stored
+        // server-side. Pids in one race share a report stem, so the stem is
+        // written once and only the person numbers follow: "<stem>~2.6.10".
+        function encodeSelection(pids) {
+          var byStem = new Map();
+          pids.forEach(function (pid) {
+            var cut = pid.lastIndexOf("::person_");
+            if (cut < 0) return;
+            var stem = pid.slice(0, cut);
+            var num = parseInt(pid.slice(cut + "::person_".length), 10);
+            if (isNaN(num)) return;
+            if (!byStem.has(stem)) byStem.set(stem, []);
+            byStem.get(stem).push(num);
+          });
+          var parts = [];
+          byStem.forEach(function (nums, stem) {
+            parts.push(stem + "~" + nums.sort(function (a, b) { return a - b; }).join("."));
+          });
+          return parts.join("_");
+        }
+
+        function decodeSelection(raw) {
+          if (!raw) return [];
+          var pids = [];
+          raw.split("_").forEach(function (group) {
+            var at = group.indexOf("~");
+            if (at < 0) return;
+            var stem = group.slice(0, at);
+            group.slice(at + 1).split(".").forEach(function (n) {
+              var num = parseInt(n, 10);
+              if (isNaN(num)) return;
+              var pid = stem + "::person_" + String(num).padStart(4, "0");
+              if (cardByPid.has(pid)) pids.push(pid); // ignore ids not in this race
+            });
+          });
+          return pids;
+        }
+
+        var sharedPids = decodeSelection(new URLSearchParams(window.location.search).get("fav"));
+        var sharedMode = sharedPids.length > 0;
+        var shared = new Set(sharedPids);
 
         // Favorites live only in this browser; nothing is sent to the server.
         // Storage can be unavailable (private mode, blocked cookies) — degrade
@@ -128,18 +185,26 @@
 
         var favOnly = false;
 
+        // In shared mode the bar and filter reflect the link's selection; the
+        // visitor's own saved favorites are left untouched until they adopt it.
+        function activeSet() {
+          return sharedMode ? shared : favorites;
+        }
+
         function apply() {
           var q = input.value.trim();
+          var set = activeSet();
+          var limitToSet = sharedMode || favOnly;
           var shown = 0;
           cards.forEach(function (c) {
             var bib = c.getAttribute("data-bib") || "";
-            var isFav = favorites.has(c.getAttribute("data-pid"));
-            var ok = (!q || bib.indexOf(q) === 0) && (!favOnly || isFav);
+            var inSet = set.has(c.getAttribute("data-pid"));
+            var ok = (!q || bib.indexOf(q) === 0) && (!limitToSet || inSet);
             c.hidden = !ok;
             if (ok) shown++;
           });
-          favCountEl.textContent = String(favorites.size);
-          if (q || favOnly) {
+          favCountEl.textContent = String(set.size);
+          if (q || limitToSet) {
             countEl.textContent = shown + " match" + (shown === 1 ? "" : "es");
           } else {
             countEl.textContent = "";
@@ -178,22 +243,32 @@
           link.appendChild(label);
           chip.appendChild(link);
 
-          var remove = document.createElement("button");
-          remove.type = "button";
-          remove.className = "fav-chip-x";
-          remove.setAttribute("aria-label", "Remove " + (bib ? "#" + bib : "person") + " from favorites");
-          remove.textContent = "×";
-          remove.addEventListener("click", function () {
-            toggleFavorite(pid);
-          });
-          chip.appendChild(remove);
+          if (!sharedMode) {
+            var remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "fav-chip-x";
+            remove.setAttribute("aria-label", "Remove " + (bib ? "#" + bib : "person") + " from favorites");
+            remove.textContent = "×";
+            remove.addEventListener("click", function () {
+              toggleFavorite(pid);
+            });
+            chip.appendChild(remove);
+          }
           return chip;
         }
 
         function renderBar() {
-          favBar.hidden = favorites.size === 0;
+          var set = activeSet();
+          favBar.hidden = set.size === 0;
+          favBar.classList.toggle("is-shared", sharedMode);
+          favLabel.textContent = sharedMode ? "Shared selection" : "Favorites";
+          favNote.textContent = sharedMode
+            ? "from a shared link"
+            : "kept in this browser only";
+          favOwnActions.hidden = sharedMode;
+          favSharedActions.hidden = !sharedMode;
           favItems.textContent = "";
-          favorites.forEach(function (pid) {
+          set.forEach(function (pid) {
             var chip = makeChip(pid);
             if (chip) favItems.appendChild(chip);
           });
@@ -226,6 +301,57 @@
           favToggle.setAttribute("aria-pressed", favOnly ? "true" : "false");
           apply();
         });
+
+        function shareUrl() {
+          var url = new URL(window.location.href);
+          url.searchParams.set("fav", encodeSelection(Array.from(favorites)));
+          return url.toString();
+        }
+
+        function flash(button, message) {
+          var original = button.textContent;
+          button.textContent = message;
+          button.disabled = true;
+          window.setTimeout(function () {
+            button.textContent = original;
+            button.disabled = false;
+          }, 1600);
+        }
+
+        favShare.addEventListener("click", function () {
+          if (favorites.size === 0) return;
+          var link = shareUrl();
+          // Clipboard needs a secure context and can be blocked; fall back to
+          // showing the link so the picks are never a dead end.
+          if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(link).then(
+              function () { flash(favShare, "Link copied"); },
+              function () { window.prompt("Copy this link:", link); }
+            );
+          } else {
+            window.prompt("Copy this link:", link);
+          }
+        });
+
+        favAdopt.addEventListener("click", function () {
+          shared.forEach(function (pid) { favorites.add(pid); });
+          persist();
+          leaveSharedMode();
+          flash(favAdopt, "Saved");
+        });
+
+        favExit.addEventListener("click", leaveSharedMode);
+
+        function leaveSharedMode() {
+          sharedMode = false;
+          shared.clear();
+          var url = new URL(window.location.href);
+          url.searchParams.delete("fav");
+          window.history.replaceState({}, "", url.toString());
+          cards.forEach(paint);
+          renderBar();
+          apply();
+        }
 
         favClear.addEventListener("click", function () {
           favorites.clear();
