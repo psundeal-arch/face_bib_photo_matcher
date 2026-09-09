@@ -376,6 +376,9 @@ def process_image(
             "face_hash": _encoding_hash(embedding),
             "_embedding": embedding.tolist(),
             "det_score": float(getattr(detected, "det_score", 0.0)),
+            # Kept so face-crop thumbnails can be derived later without
+            # re-downloading and re-detecting the photo.
+            "bbox": [left, top, right, bottom],
         }
 
         if enable_bib_ocr:
@@ -411,6 +414,9 @@ def process_image(
         "face_count": len(faces),
         "faces": faces,
         "bib_numbers": bib_numbers,
+        # Face bboxes above are in this image's pixel space.
+        "width": int(bgr.shape[1]),
+        "height": int(bgr.shape[0]),
     }
 
 
