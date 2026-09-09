@@ -129,20 +129,26 @@
         // A share link carries the picks in the URL itself — nothing is stored
         // server-side. Pids in one race share a report stem, so the stem is
         // written once and only the person numbers follow: "<stem>~2.6.10".
+        // Pids in one race share a report stem, so the stem is written once and
+        // the per-person ids follow: "<stem>~<id>.<id>". The id part is treated
+        // as opaque — it changed format once already, and a decoder that assumes
+        // its shape silently produces empty links.
+        var PID_SEP = "::";
+
         function encodeSelection(pids) {
           var byStem = new Map();
           pids.forEach(function (pid) {
-            var cut = pid.lastIndexOf("::person_");
+            var cut = pid.lastIndexOf(PID_SEP);
             if (cut < 0) return;
             var stem = pid.slice(0, cut);
-            var num = parseInt(pid.slice(cut + "::person_".length), 10);
-            if (isNaN(num)) return;
+            var id = pid.slice(cut + PID_SEP.length);
+            if (!id) return;
             if (!byStem.has(stem)) byStem.set(stem, []);
-            byStem.get(stem).push(num);
+            byStem.get(stem).push(id);
           });
           var parts = [];
-          byStem.forEach(function (nums, stem) {
-            parts.push(stem + "~" + nums.sort(function (a, b) { return a - b; }).join("."));
+          byStem.forEach(function (ids, stem) {
+            parts.push(stem + "~" + ids.sort().join("."));
           });
           return parts.join("_");
         }
@@ -154,10 +160,9 @@
             var at = group.indexOf("~");
             if (at < 0) return;
             var stem = group.slice(0, at);
-            group.slice(at + 1).split(".").forEach(function (n) {
-              var num = parseInt(n, 10);
-              if (isNaN(num)) return;
-              var pid = stem + "::person_" + String(num).padStart(4, "0");
+            group.slice(at + 1).split(".").forEach(function (id) {
+              if (!id) return;
+              var pid = stem + PID_SEP + id;
               if (cardByPid.has(pid)) pids.push(pid); // ignore ids not in this race
             });
           });

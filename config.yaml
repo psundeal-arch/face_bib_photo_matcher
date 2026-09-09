@@ -31,10 +31,10 @@ website:
     "2026 SU Mother's Day 5k": reports_2026_su_mothersday_5k
     "2026 Boston Marathon": reports_2026_boston_marathon
     "2026 SU Summer Picnic": reports_2026_su_summer_picnic
-    "Redmond Harvest Half (Start Line demo)": reports_redmond_startline
     # All locations clustered together, so a runner is one card carrying their
     # whole course. Built with build_person_index.py --merge-out; the directory
-    # holds only the merged sidecar, not reports.
+    # holds only the merged sidecar, not reports. The per-location reports stay
+    # on disk (the merge reads them) but are not exposed as galleries.
     "Redmond Harvest Half 2026": reports_redmond_all
   # Optional: race cover images shown on website home cover page.
   # Value can be:
