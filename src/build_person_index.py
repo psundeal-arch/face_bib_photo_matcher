@@ -24,7 +24,9 @@ import numpy as np
 from photo_urls import photo_download_url, photo_preview_url, supports_face_crop
 
 DEFAULT_DET_MIN = 0.6
-DEFAULT_COSINE_MIN = 0.50  # two faces are neighbors when cosine similarity >= this
+# Below ~0.60 buffalo_l embeddings chain distinct people into one cluster
+# (at 0.50 the Redmond album collapsed 1101 of 3005 photos into a single "person").
+DEFAULT_COSINE_MIN = 0.65  # two faces are neighbors when cosine similarity >= this
 DEFAULT_MIN_SAMPLES = 3
 PREVIEW_SUFFIX = "=w800-h560-no"
 DOWNLOAD_SUFFIX = "=d"
@@ -59,6 +61,8 @@ def collect_faces(report: Dict[str, Any], det_min: float) -> List[Dict[str, Any]
         image_name = image.get("file_name") or "unknown.jpg"
         image_bibs = image.get("bib_numbers", [])
         image_bibs = image_bibs if isinstance(image_bibs, list) else []
+        image_w = image.get("width")
+        image_h = image.get("height")
 
         for face in image.get("faces", []):
             if not isinstance(face, dict):
@@ -79,6 +83,11 @@ def collect_faces(report: Dict[str, Any], det_min: float) -> List[Dict[str, Any]
                     "image_bibs": image_bibs,
                     # Numbers OCR'd from the torso crop directly under THIS face.
                     "near_bibs": near_bibs if isinstance(near_bibs, list) else [],
+                    # Absent in reports scanned before bbox was persisted; the
+                    # crop pass falls back to re-detecting when these are None.
+                    "bbox": face.get("bbox"),
+                    "image_width": image_w,
+                    "image_height": image_h,
                 }
             )
     return faces
@@ -275,23 +284,55 @@ def _face_crop_url(source_url: str, crop_hex: str) -> str:
     return f"{source_url}{FACE_CROP_THUMB}-fcrop64=1,{crop_hex}"
 
 
+def _store_face_crop(
+    person: Dict[str, Any],
+    source_url: str,
+    l: float,
+    t: float,
+    r: float,
+    b: float,
+    w: float,
+    h: float,
+) -> None:
+    """Record the face-only thumbnail for a person from a face box in image pixels."""
+    fw, fh = max(1.0, r - l), max(1.0, b - t)
+    if supports_face_crop(source_url):
+        # Google fcrop64: server crops to this rectangle (fractions).
+        crop_hex = _fcrop64_hex(
+            (l - 0.6 * fw) / w,
+            (t - 0.7 * fh) / h,
+            (r + 0.6 * fw) / w,
+            (b + 0.9 * fh) / h,
+        )
+        person["representative"]["face_crop"] = crop_hex
+        person["representative"]["face_preview_url"] = _face_crop_url(source_url, crop_hex)
+    else:
+        # CSS crop: store how to position the fixed-size image in a square tile so
+        # only the face shows (cropping happens in the browser). Display the larger
+        # image so small/far faces stay crisp when zoomed.
+        person["representative"]["face_box"] = _css_face_box(
+            l, t, r, b, w, h, photo_download_url(source_url)
+        )
+
+
 def compute_face_crops(
     persons: List[Dict[str, Any]],
     faces: List[Dict[str, Any]],
     provider_mode: str = "auto",
     det_size: int = 640,
 ) -> Tuple[int, int]:
-    """Locate each person's face in their representative photo and store a Google
-    fcrop64 region URL so the CDN serves a face-only thumbnail (no local cropping).
+    """Store each person's face-only thumbnail (no local cropping).
 
-    Returns (resolved, attempted). The right face is chosen by matching the
-    detected embeddings against the person's representative embedding, so a group
-    photo yields this person's face rather than the largest/nearest one.
+    Uses the bbox the scan recorded for the representative face. Reports scanned
+    before bbox was persisted fall back to re-downloading that photo and
+    re-detecting, picking the face whose embedding matches the person so a group
+    photo yields this person rather than the largest/nearest face.
+
+    Returns (resolved, attempted).
     """
     import cv2  # local import: only needed for the optional crop pass
-    from face_scanner import create_insightface_app
 
-    face_app = create_insightface_app(det_size=det_size, provider_mode=provider_mode)
+    face_app = None  # built lazily; unneeded when every bbox comes from the report
 
     resolved = 0
     attempted = 0
@@ -301,9 +342,23 @@ def compute_face_crops(
             continue
         source_url = person["representative"]["source_url"]
         attempted += 1
-        ref = faces[rep_idx]["embedding"].astype(np.float32)
+
+        rep = faces[rep_idx]
+        stored_box = rep.get("bbox")
+        stored_w, stored_h = rep.get("image_width"), rep.get("image_height")
+        if stored_box and stored_w and stored_h:
+            l, t, r, b = [float(v) for v in stored_box[:4]]
+            _store_face_crop(person, source_url, l, t, r, b, float(stored_w), float(stored_h))
+            resolved += 1
+            continue
+
+        ref = rep["embedding"].astype(np.float32)
         ref = ref / (np.linalg.norm(ref) + 1e-12)
         try:
+            if face_app is None:
+                from face_scanner import create_insightface_app
+
+                face_app = create_insightface_app(det_size=det_size, provider_mode=provider_mode)
             # Google can transform via URL; other hosts serve a fixed image.
             if supports_face_crop(source_url):
                 det_url = f"{source_url}=w{FACE_CROP_SAMPLE_WIDTH}"
@@ -334,24 +389,7 @@ def compute_face_crops(
             if best_face is None or best_cos < FACE_CROP_MATCH_MIN:
                 continue
             l, t, r, b = [float(v) for v in np.asarray(best_face.bbox, np.float32)[:4]]
-            fw, fh = max(1.0, r - l), max(1.0, b - t)
-
-            if supports_face_crop(source_url):
-                # Google fcrop64: server crops to this rectangle (fractions).
-                left = (l - 0.6 * fw) / w
-                top = (t - 0.7 * fh) / h
-                right = (r + 0.6 * fw) / w
-                bottom = (b + 0.9 * fh) / h
-                crop_hex = _fcrop64_hex(left, top, right, bottom)
-                person["representative"]["face_crop"] = crop_hex
-                person["representative"]["face_preview_url"] = _face_crop_url(source_url, crop_hex)
-            else:
-                # CSS crop: store how to position the fixed-size image in a square
-                # tile so only the face shows (cropping happens in the browser).
-                # Display the larger image so small/far faces stay crisp when zoomed.
-                person["representative"]["face_box"] = _css_face_box(
-                    l, t, r, b, w, h, photo_download_url(source_url)
-                )
+            _store_face_crop(person, source_url, l, t, r, b, float(w), float(h))
             resolved += 1
         except Exception:
             continue

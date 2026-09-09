@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -124,6 +125,43 @@ class TestVoteBib(unittest.TestCase):
 
     def test_no_reads_returns_none(self) -> None:
         self.assertEqual(bpi._vote_bib([self._f("https://x/1", [])]), (None, []))
+
+
+class TestFaceCropsFromStoredBbox(unittest.TestCase):
+    URL = "https://rsu-photos-v2-v2prod.s3.amazonaws.com/thumbs_v3/p.jpg"
+
+    def _person(self):
+        return {"representative": {"source_url": self.URL}, "_rep_face_index": 0}
+
+    def test_stored_bbox_resolves_without_network_or_model(self) -> None:
+        faces = [{
+            "embedding": np.array([1.0, 0.0], dtype=np.float32),
+            "bbox": [100, 120, 200, 240],
+            "image_width": 1400,
+            "image_height": 933,
+        }]
+        person = self._person()
+        # Would raise on any download or model load; stored bbox must avoid both.
+        resolved, attempted = bpi.compute_face_crops([person], faces)
+
+        self.assertEqual((resolved, attempted), (1, 1))
+        self.assertIn("face_box", person["representative"])
+
+    def test_missing_bbox_falls_back_instead_of_resolving(self) -> None:
+        # A report scanned before bbox was persisted must not be silently
+        # resolved from nothing; it belongs to the re-detect fallback.
+        import face_scanner
+
+        faces = [{"embedding": np.array([1.0, 0.0], dtype=np.float32)}]
+        person = self._person()
+        with mock.patch.object(
+            face_scanner, "create_insightface_app", side_effect=RuntimeError("no model")
+        ) as loader:
+            resolved, attempted = bpi.compute_face_crops([person], faces)
+
+        loader.assert_called_once()  # took the fallback, not the stored path
+        self.assertEqual((resolved, attempted), (0, 1))
+        self.assertNotIn("face_box", person["representative"])
 
 
 if __name__ == "__main__":
