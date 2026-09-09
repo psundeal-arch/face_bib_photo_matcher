@@ -57,7 +57,6 @@ class TestBuildPersons(unittest.TestCase):
 
         self.assertEqual(len(persons), 1)
         person = persons[0]
-        self.assertEqual(person["person_id"], "person_0001")
         self.assertEqual(person["face_count"], 3)
         self.assertEqual(person["photo_count"], 2)  # p1 deduped
         # Representative comes from the highest det_score face (0.9 -> p2).
@@ -76,13 +75,56 @@ class TestBuildPersons(unittest.TestCase):
         persons = bpi.build_persons(faces, labels)
         # Cluster 1 has 2 photos, cluster 0 has 1 -> the 2-photo person ranks first.
         self.assertEqual(persons[0]["photo_count"], 2)
-        self.assertEqual(persons[0]["person_id"], "person_0001")
         self.assertEqual(persons[1]["photo_count"], 1)
 
     def test_noise_faces_excluded(self) -> None:
         faces = [self._face([1, 0], 0.9, "https://x/a1")]
         labels = np.array([-1])
         self.assertEqual(bpi.build_persons(faces, labels), [])
+
+
+class TestStablePersonIds(unittest.TestCase):
+    """person_id must survive a rebuild that reorders people.
+
+    Saved favorites and share links store the id, so deriving it from rank would
+    break every one of them whenever an album is added.
+    """
+
+    def _face(self, emb, det, url, fhash):
+        return {
+            "embedding": np.asarray(emb, dtype=np.float32),
+            "det_score": float(det),
+            "source_url": url,
+            "image_name": "x.jpg",
+            "image_bibs": [],
+            "face_hash": fhash,
+        }
+
+    def test_id_unchanged_when_another_person_outranks_them(self) -> None:
+        alice = self._face([1, 0], 0.9, "https://x/a1", "hash-alice")
+        first = bpi.build_persons([alice], np.array([0]))
+        alice_id = first[0]["person_id"]
+
+        # Rebuild with a second person who has more photos and now ranks first.
+        faces = [
+            alice,
+            self._face([0, 1], 0.9, "https://x/b1", "hash-bob"),
+            self._face([0, 1], 0.9, "https://x/b2", "hash-bob2"),
+        ]
+        second = bpi.build_persons(faces, np.array([0, 1, 1]))
+
+        self.assertEqual(second[0]["photo_count"], 2)  # Bob took the top spot
+        moved = next(p for p in second if p["photo_count"] == 1)
+        self.assertEqual(moved["person_id"], alice_id)
+
+    def test_ids_are_distinct_per_person(self) -> None:
+        faces = [
+            self._face([1, 0], 0.9, "https://x/a1", "hash-a"),
+            self._face([0, 1], 0.9, "https://x/b1", "hash-b"),
+        ]
+        persons = bpi.build_persons(faces, np.array([0, 1]))
+        self.assertEqual(len({p["person_id"] for p in persons}), 2)
+
 
 
 class TestPhotoUrls(unittest.TestCase):

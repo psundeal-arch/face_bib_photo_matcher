@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -88,6 +89,8 @@ def collect_faces(report: Dict[str, Any], det_min: float) -> List[Dict[str, Any]
                     "bbox": face.get("bbox"),
                     "image_width": image_w,
                     "image_height": image_h,
+                    # Seeds a stable person_id (see build_persons).
+                    "face_hash": face.get("face_hash"),
                 }
             )
     return faces
@@ -258,8 +261,13 @@ def build_persons(
 
     # Most-photographed people first.
     persons.sort(key=lambda p: (-p["photo_count"], -p["face_count"]))
-    for rank, person in enumerate(persons, start=1):
-        person["person_id"] = f"person_{rank:04d}"
+    # The id is derived from the representative face, NOT from rank: adding an
+    # album reshuffles ranks, and a rank-based id would invalidate every saved
+    # favorite and share link on each rebuild.
+    for person in persons:
+        rep = faces[person["_rep_face_index"]]
+        seed = rep.get("face_hash") or f"{rep['source_url']}|{rep.get('bbox')}"
+        person["person_id"] = "p" + hashlib.sha1(str(seed).encode("utf-8")).hexdigest()[:12]
     # Move person_id to the front for readability.
     return [
         {"person_id": p.pop("person_id"), **p} for p in persons
@@ -476,6 +484,80 @@ def build_person_index(
     }
 
 
+def build_merged_index(
+    report_files: List[Path],
+    det_min: float,
+    cosine_min: float,
+    min_samples: int,
+    face_crops: bool = False,
+    provider_mode: str = "auto",
+) -> Dict[str, Any]:
+    """Cluster every report together so one person spans albums.
+
+    Per-report clustering makes the same runner a separate person at each
+    photo location. Pooling the faces first gives one card carrying their whole
+    course. Reports are read one at a time and released, since holding several
+    200MB+ reports at once would dwarf the face records we keep.
+    """
+    faces: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    for report_path in report_files:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        found = collect_faces(report, det_min=det_min)
+        faces.extend(found)
+        album = report.get("album", {}) if isinstance(report.get("album"), dict) else {}
+        sources.append(
+            {
+                "report": report_path.name,
+                "album_title": album.get("album_title"),
+                "album_url": album.get("album_url"),
+                "faces": len(found),
+            }
+        )
+        del report
+        print(f"  {report_path.name}: {len(found)} faces", flush=True)
+
+    if faces:
+        embeddings = np.vstack([f["embedding"] for f in faces])
+        print(f"  clustering {len(faces)} faces…", flush=True)
+        labels = dbscan_cosine(embeddings, cosine_min=cosine_min, min_samples=min_samples)
+    else:
+        labels = np.empty(0, dtype=np.int64)
+
+    persons = build_persons(faces, labels)
+    clustered = int((labels >= 0).sum()) if labels.size else 0
+    noise = int((labels < 0).sum()) if labels.size else 0
+
+    crops_resolved = 0
+    if face_crops and persons:
+        crops_resolved, crops_attempted = compute_face_crops(persons, faces, provider_mode=provider_mode)
+        print(f"  face crops: {crops_resolved}/{crops_attempted} resolved")
+
+    for person in persons:
+        person.pop("_rep_face_index", None)
+
+    return {
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "merged_from": sources,
+        "album_title": None,
+        "album_url": None,
+        "params": {
+            "det_min": det_min,
+            "cosine_min": cosine_min,
+            "min_samples": min_samples,
+            "method": "dbscan_cosine",
+            "face_crops": bool(face_crops),
+            "merged": True,
+        },
+        "person_count": len(persons),
+        "faces_considered": len(faces),
+        "faces_clustered": clustered,
+        "faces_noise": noise,
+        "face_crops_resolved": crops_resolved,
+        "persons": persons,
+    }
+
+
 def persons_sidecar_path(report_path: Path) -> Path:
     return report_path.with_suffix(".persons.json")
 
@@ -487,6 +569,7 @@ def run(
     min_samples: int,
     face_crops: bool = False,
     provider_mode: str = "auto",
+    merge_out: Optional[Path] = None,
 ) -> int:
     report_files: List[Path] = []
     for path in paths:
@@ -502,6 +585,26 @@ def run(
     if not report_files:
         print("No report files to process.")
         return 2
+
+    if merge_out is not None:
+        index = build_merged_index(
+            report_files,
+            det_min=det_min,
+            cosine_min=cosine_min,
+            min_samples=min_samples,
+            face_crops=face_crops,
+            provider_mode=provider_mode,
+        )
+        merge_out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = merge_out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(index, indent=2), encoding="utf-8")
+        tmp.replace(merge_out)  # the site may be reading the old one
+        print(
+            f"merged {len(report_files)} reports: {index['person_count']} persons "
+            f"({index['faces_clustered']} faces clustered, {index['faces_noise']} noise) "
+            f"-> {merge_out}"
+        )
+        return 0
 
     for report_path in report_files:
         try:
@@ -545,6 +648,14 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         choices=["auto", "cpu", "coreml"],
         help="InsightFace execution provider for the face-crop pass (default: auto)",
     )
+    parser.add_argument(
+        "--merge-out",
+        default=None,
+        help=(
+            "Cluster every given report together and write one sidecar here, so a "
+            "person photographed at several locations is one card instead of one per album"
+        ),
+    )
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -557,6 +668,7 @@ def main() -> int:
         min_samples=args.min_samples,
         face_crops=args.face_crops,
         provider_mode=args.provider,
+        merge_out=Path(args.merge_out) if args.merge_out else None,
     )
 
 
