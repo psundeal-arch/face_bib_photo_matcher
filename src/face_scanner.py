@@ -44,7 +44,11 @@ BIB_RE = re.compile(r"\b\d{2,5}\b")
 DEFAULT_INSIGHTFACE_MODEL_NAME = "buffalo_l"
 DEFAULT_INSIGHTFACE_PROVIDER = "auto"
 DEFAULT_OCR_MIN_SCORE = 0.45
-DEFAULT_OCR_VARIANT_NAMES = ["otsu"]
+# Grayscale, NOT a binarization. Otsu splits dark clothing from the bright bib,
+# which puts the bib's white background and its digits on the same side of the
+# threshold — the number is flattened away and nothing is read. Measured over 148
+# faces: gray alone found 25 bibs otsu missed, otsu found 1 gray missed.
+DEFAULT_OCR_VARIANT_NAMES = ["gray"]
 _OCR_TLS = threading.local()
 HEIC_SUFFIXES = {".heic", ".heif"}
 
