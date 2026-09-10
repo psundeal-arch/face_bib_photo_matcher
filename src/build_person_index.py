@@ -340,7 +340,9 @@ def printed_on_every_bib(
         seen_by.update(numbers)
 
     limit = max(floor, int(len(clusters) * max_share))
-    spread = {number for number, count in seen_by.items() if count > limit}
+    # >= not >: #00, a running club's shirt logo, was read for exactly as many
+    # people as the limit and slipped through by one.
+    spread = {number for number, count in seen_by.items() if count >= limit}
     if not spread:
         return set()
 

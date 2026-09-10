@@ -27,14 +27,26 @@ def select(persons_path: Path, min_duplicates: int) -> tuple[list, dict]:
         if bib:
             claimants[str(bib["number"])] += 1
 
+    # A clipped crop reads bib 224 as "22", so a number that is the start of
+    # another number in this album is a truncation suspect. Those are not
+    # necessarily shared with anyone, so neither rule above would catch them.
+    all_numbers = set(claimants)
+    truncated_looking = {
+        number
+        for number in all_numbers
+        if any(other != number and other.startswith(number) for other in all_numbers)
+    }
+
     urls: dict = {}
-    no_bib = contested = 0
+    no_bib = contested = clipped = 0
     for person in persons:
         bib = person.get("bib")
         if bib is None:
             no_bib += 1
         elif claimants[str(bib["number"])] >= min_duplicates:
             contested += 1
+        elif str(bib["number"]) in truncated_looking:
+            clipped += 1
         else:
             continue
         for photo in person.get("photos", []):
@@ -46,6 +58,7 @@ def select(persons_path: Path, min_duplicates: int) -> tuple[list, dict]:
         "persons_total": len(persons),
         "persons_without_bib": no_bib,
         "persons_with_contested_bib": contested,
+        "persons_with_clipped_looking_bib": clipped,
         "photos": len(urls),
     }
     return list(urls), stats
@@ -79,10 +92,11 @@ def main() -> int:
         encoding="utf-8",
     )
     print(
-        f"{stats['persons_without_bib']} people with no bib + "
+        f"{stats['persons_without_bib']} with no bib + "
         f"{stats['persons_with_contested_bib']} whose bib is claimed by "
-        f"{args.min_duplicates}+ people -> {stats['photos']} photos "
-        f"(of {stats['persons_total']} people) -> {out}"
+        f"{args.min_duplicates}+ people + "
+        f"{stats['persons_with_clipped_looking_bib']} whose bib starts another one "
+        f"-> {stats['photos']} photos (of {stats['persons_total']} people) -> {out}"
     )
     return 0
 

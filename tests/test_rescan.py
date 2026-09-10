@@ -45,6 +45,19 @@ class TestSelectRescanUrls(unittest.TestCase):
         self.assertEqual(set(urls), {"z0-1", "z1-1", "z2-1", "z3-1"})
         self.assertEqual(stats["persons_with_contested_bib"], 4)
 
+    def test_a_bib_that_starts_another_bib_is_selected(self) -> None:
+        # 224 clipped by the crop reads "22"; nobody else claims "22", so only
+        # the prefix relationship reveals it.
+        self._write([_person("a", "22", ["u1"]), _person("b", "224", ["u2"])])
+        urls, stats = select_rescan_urls.select(self.path, min_duplicates=4)
+        self.assertEqual(set(urls), {"u1"})
+        self.assertEqual(stats["persons_with_clipped_looking_bib"], 1)
+
+    def test_unrelated_numbers_are_left_alone(self) -> None:
+        self._write([_person("a", "682", ["u1"]), _person("b", "683", ["u2"])])
+        urls, _ = select_rescan_urls.select(self.path, min_duplicates=4)
+        self.assertEqual(urls, [])
+
     def test_photos_shared_by_two_selected_people_appear_once(self) -> None:
         self._write([_person("a", None, ["shared"]), _person("b", None, ["shared"])])
         urls, _ = select_rescan_urls.select(self.path, min_duplicates=4)
