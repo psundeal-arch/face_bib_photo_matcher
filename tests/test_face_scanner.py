@@ -95,3 +95,32 @@ class TestFaceScanner(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTruncatedBibReads(unittest.TestCase):
+    """A crop that clips the bib reads a confident wrong number.
+
+    Bib 224 cut off at the crop edge read "22" at score 1.00, which is worse
+    than reading nothing. The scan now also reads a wider crop, and a number
+    that is only the start of another one read here is the clipped version.
+    """
+
+    def test_prefix_is_dropped_for_the_longer_read(self) -> None:
+        self.assertEqual(
+            fs._drop_truncated_reads({"22": 1.0, "224": 1.0}), {"224": 1.0}
+        )
+
+    def test_distinct_numbers_are_both_kept(self) -> None:
+        out = fs._drop_truncated_reads({"682": 0.9, "683": 0.8})
+        self.assertEqual(set(out), {"682", "683"})
+
+    def test_nothing_to_drop_passes_through(self) -> None:
+        self.assertEqual(fs._drop_truncated_reads({"224": 0.9}), {"224": 0.9})
+
+    def test_crop_width_scales_the_box(self) -> None:
+        img = np.zeros((400, 400, 3), dtype=np.uint8)
+        bbox = (100, 220, 160, 180)  # top, right, bottom, left -> 40px wide face
+        tight = fs._crop_torso_region(img, bbox, width_scale=0.5)
+        wide = fs._crop_torso_region(img, bbox, width_scale=1.0)
+        self.assertEqual(tight.shape[1], 80)
+        self.assertEqual(wide.shape[1], 120)

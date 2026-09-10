@@ -49,6 +49,10 @@ DEFAULT_OCR_MIN_SCORE = 0.45
 # threshold — the number is flattened away and nothing is read. Measured over 148
 # faces: gray alone found 25 bibs otsu missed, otsu found 1 gray missed.
 DEFAULT_OCR_VARIANT_NAMES = ["gray"]
+# Torso crop half-widths, as a multiple of face width on each side. The tight
+# crop keeps a neighbour's bib out; the wider one recovers a number the tight
+# crop clips (bib 224 read as "22" at score 1.00).
+TORSO_WIDTH_SCALES = (0.5, 1.0)
 _OCR_TLS = threading.local()
 HEIC_SUFFIXES = {".heic", ".heif"}
 
@@ -144,20 +148,39 @@ def _encoding_hash(encoding: np.ndarray) -> str:
     return hashlib.sha256(rounded.tobytes()).hexdigest()
 
 
-def _crop_torso_region(img: np.ndarray, bbox: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
+def _crop_torso_region(
+    img: np.ndarray,
+    bbox: Tuple[int, int, int, int],
+    width_scale: float = 0.5,
+    height_scale: float = 3.2,
+) -> Optional[np.ndarray]:
     top, right, bottom, left = bbox
     h, w = img.shape[:2]
     face_w = max(1, right - left)
     face_h = max(1, bottom - top)
 
-    x1 = max(0, left - face_w // 2)
-    x2 = min(w, right + face_w // 2)
+    x1 = max(0, int(left - face_w * width_scale))
+    x2 = min(w, int(right + face_w * width_scale))
     y1 = min(h, bottom)
-    y2 = min(h, bottom + int(face_h * 3.2))
+    y2 = min(h, bottom + int(face_h * height_scale))
 
     if y2 <= y1 or x2 <= x1:
         return None
     return img[y1:y2, x1:x2]
+
+
+def _drop_truncated_reads(reads: Dict[str, float]) -> Dict[str, float]:
+    """Discard a number that is only the start of another number read here.
+
+    A crop that clips the bib produces a confident wrong answer: bib 224 cut off
+    at the crop edge reads "22" at score 1.00. Reading a wider crop as well
+    surfaces both, and the longer one is the real number.
+    """
+    out = dict(reads)
+    for short in list(out):
+        if any(long != short and long.startswith(short) for long in reads):
+            del out[short]
+    return out
 
 
 def _load_image_bgr(image_path: Path) -> Optional[np.ndarray]:
@@ -386,10 +409,22 @@ def process_image(
         }
 
         if enable_bib_ocr:
-            torso = _crop_torso_region(bgr, (top, right, bottom, left))
+            # Two crops: the tight one keeps a neighbour's bib out, the wider one
+            # catches a number the tight crop clips (see _drop_truncated_reads).
+            local_scores: Dict[str, float] = {}
+            for width_scale in TORSO_WIDTH_SCALES:
+                torso = _crop_torso_region(
+                    bgr, (top, right, bottom, left), width_scale=width_scale
+                )
+                if torso is None or torso.size == 0:
+                    continue
+                for num, conf in _ocr_bib_candidates(torso).items():
+                    if conf > local_scores.get(num, -1.0):
+                        local_scores[num] = conf
+            local_scores = _drop_truncated_reads(local_scores)
+
             face_bibs: List[Dict[str, object]] = []
-            if torso is not None and torso.size > 0:
-                local_scores = _ocr_bib_candidates(torso)
+            if local_scores:
                 for num, conf in local_scores.items():
                     if conf > bib_scores.get(num, -1.0):
                         bib_scores[num] = conf
