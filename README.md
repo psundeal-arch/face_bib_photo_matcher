@@ -211,6 +211,45 @@ Each JSON contains:
 - `images`: per-image face and bib OCR results
   - each face now includes `embedding` (InsightFace vector) so cross-photo person matching can run from report JSON alone
 
+## People Gallery (Person Index)
+
+Script: `src/build_person_index.py`
+
+Clusters the faces in one or more reports into people, and writes a `*.persons.json`
+sidecar the website reads. `--merge-out` clusters several albums together so a runner
+photographed at different locations is one person instead of one per album.
+
+```bash
+# one album
+python src/build_person_index.py <reports_dir>/ --face-crops --provider cpu
+
+# every location of a race as a single gallery
+python src/build_person_index.py reports_a/ reports_b/ \
+  --merge-out reports_all/merged.persons.json --face-crops --provider cpu
+```
+
+Then warm the crop cache, or the first visitor waits while the server fetches every
+source photo: `python src/warm_face_crops.py "<race label>" --workers 6`.
+
+### Clustering parameters
+
+| Flag | Default | Why |
+| --- | --- | --- |
+| `--min-face-px` | 40 | Faces narrower than this carry no usable identity — the embedding washes out and sits close to every other blurred face. Admitting them merged unrelated runners into one 1257-photo "person" (median face width 29px). 40px is the floor where clusters still hold; 30px collapses into a 634-photo blend. |
+| `--cosine-min` | 0.65 | Below ~0.60 the embeddings chain distinct people together. Chosen by measuring bib-read purity per cluster: it plateaus at 0.65 while higher values mainly split one person across several clusters. |
+| `--min-samples` | 3 | DBSCAN core-point rule. The merged Redmond gallery uses 2 to keep sparse people. |
+| `--no-bib-merge` | bib merging on | By default two clusters are rejoined when they voted the same bib **and** their faces still match at 0.45 — enough to reunite a runner shot from the front and the side, without fusing different people when a number is misread. Pass the flag to turn that off. |
+
+Raising `--min-face-px` costs coverage unevenly: locations shot from a distance lose
+almost everything. NE 85th St Bridge (median face 31px) keeps 2345 photos at 40px but
+only 100 at 60px.
+
+### Checking whether a cluster is really one person
+
+Crop each member at the **bbox stored in the report**. Re-detecting and taking the
+highest-scoring face shows a bystander in group photos, which makes clean clusters look
+blended — that mistake produced two wrong conclusions before it was caught.
+
 ## Scan Config Benchmark
 
 Script: `src/benchmark_face_scanner.py`
