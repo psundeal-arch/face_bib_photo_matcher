@@ -37,12 +37,13 @@ DEFAULT_BIB_MERGE_SUPPORT = 2
 # A face this narrow carries no usable identity: the embedding washes out and
 # sits close to every other blurred face, so admitting them fused unrelated
 # runners into a single 1257-photo "person" (median face width there: 29px).
-# 50px keeps the largest cluster at ~65 photos — spot-checked as one runner —
-# while 60px costs half the photo coverage and all but wipes out the distant
-# locations (NE 85th St Bridge fell to 100 of 1596 photos). Raise it if false
-# merges reappear; check by cropping members at their stored bbox, since
-# picking the highest-scoring face in a group photo shows the wrong person.
-DEFAULT_MIN_FACE_PX = 50
+# 40px is the floor where clusters still hold: the largest is ~118 photos and
+# spot-checks as one runner, while 30px collapses into a 634-photo blend of
+# different people. It covers 10109 photos against 7435 at 50px. Raise it if
+# false merges reappear; check by cropping members at their stored bbox, since
+# picking the highest-scoring face in a group photo shows the wrong person and
+# makes clean clusters look blended.
+DEFAULT_MIN_FACE_PX = 40
 PREVIEW_SUFFIX = "=w800-h560-no"
 DOWNLOAD_SUFFIX = "=d"
 # Detection sample width for locating a face box; bbox is stored as fractions so
