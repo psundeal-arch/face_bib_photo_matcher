@@ -19,6 +19,7 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Any, Dict, Tuple
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -61,21 +62,99 @@ def _scan_one(i: int, url: str, enable_bib_ocr: bool, provider: str) -> dict:
     return res
 
 
-def scan(urls_json: Path, out_path: Path, enable_bib_ocr: bool, provider: str, workers: int) -> int:
+def _load_existing_progress(out_path: Path) -> Tuple[Dict[int, Dict[str, Any]], set]:
+    """Read a checkpoint written by a previous run (see shared_album_downloader).
+
+    Face ids are assigned in one pass at the end, so a checkpoint carries the
+    embedding under its final name; put it back where the scan expects it.
+    """
+    results: Dict[int, Dict[str, Any]] = {}
+    processed: set = set()
+    try:
+        payload = json.loads(out_path.read_text(encoding="utf-8"))
+    except Exception:
+        return results, processed
+
+    for item in payload.get("images", []):
+        if not isinstance(item, dict):
+            continue
+        index = item.get("media_index")
+        url = item.get("source_url")
+        if not isinstance(index, int) or not isinstance(url, str):
+            continue
+        for face in item.get("faces", []):
+            if isinstance(face, dict) and "embedding" in face and "_embedding" not in face:
+                face["_embedding"] = face.pop("embedding")
+                face.pop("face_id", None)
+        results[index] = item
+        processed.add(url)
+    return results, processed
+
+
+def _write_checkpoint(out_path: Path, src: Dict[str, Any], results: Dict[int, Dict[str, Any]]) -> None:
+    """Persist progress so a killed scan resumes instead of starting over.
+
+    Written without face ids: those are assigned globally once the scan ends,
+    and assign_face_ids_in_place cannot be run twice over the same faces.
+    """
+    images = []
+    for index in sorted(results):
+        item = dict(results[index])
+        faces = []
+        for face in item.get("faces", []):
+            face = dict(face)
+            emb = face.pop("_embedding", None)
+            if emb is not None:
+                face["embedding"] = [round(float(v), 6) for v in emb]
+            faces.append(face)
+        item["faces"] = faces
+        images.append(item)
+
+    payload = {
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "album": {"album_title": src.get("album_title"), "album_url": src.get("album_url")},
+        "checkpoint": True,
+        "images": images,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(out_path)  # atomic: a crash mid-write cannot corrupt the checkpoint
+
+
+def scan(
+    urls_json: Path,
+    out_path: Path,
+    enable_bib_ocr: bool,
+    provider: str,
+    workers: int,
+    checkpoint_batch: int = 500,
+) -> int:
     src = json.loads(urls_json.read_text(encoding="utf-8"))
     urls = src.get("urls", [])
     if not urls:
         print("No urls in input.")
         return 2
 
-    results: dict = {}
-    done = 0
+    results, processed = _load_existing_progress(out_path)
+    todo = [(i, u) for i, u in enumerate(urls, start=1) if u not in processed]
+    if processed:
+        print(f"Resume: {len(processed)} already scanned, {len(todo)} to go", flush=True)
+
+    done = len(processed)
+    since_flush = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = {ex.submit(_scan_one, i, u, enable_bib_ocr, provider): i for i, u in enumerate(urls, start=1)}
+        futs = {ex.submit(_scan_one, i, u, enable_bib_ocr, provider): i for i, u in todo}
         for fut in as_completed(futs):
             res = fut.result()
             results[res["media_index"]] = res
             done += 1
+            since_flush += 1
+            if since_flush >= checkpoint_batch:
+                with _print_lock:
+                    _write_checkpoint(out_path, src, results)
+                    print(f"  checkpoint: {len(results)} photos saved", flush=True)
+                since_flush = 0
             if done % 25 == 0 or done == len(urls):
                 with _print_lock:
                     ok = sum(1 for r in results.values() if r.get("status") == "ok")
@@ -115,9 +194,12 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--no-bib-ocr", action="store_true")
     ap.add_argument("--provider", default="auto", choices=["auto", "cpu", "coreml"])
+    ap.add_argument("--checkpoint-batch", type=int, default=500,
+                    help="Save progress every N photos so a killed scan resumes (0 disables)")
     args = ap.parse_args()
     return scan(Path(args.urls_json), Path(args.out_report),
-                enable_bib_ocr=not args.no_bib_ocr, provider=args.provider, workers=args.workers)
+                enable_bib_ocr=not args.no_bib_ocr, provider=args.provider, workers=args.workers,
+                checkpoint_batch=args.checkpoint_batch if args.checkpoint_batch > 0 else 10**9)
 
 
 if __name__ == "__main__":
