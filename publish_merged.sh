@@ -30,7 +30,7 @@ echo "[$(date -Is)] merging ${#DIRS[@]} albums: ${DIRS[*]}"
 mkdir -p reports_redmond_all
 .venv/bin/python src/build_person_index.py "${DIRS[@]}" \
   --merge-out "$OUT" --face-crops --provider cpu \
-  --cosine-min 0.65 --min-samples 2 2>&1 | grep -E 'faces|clustering|face crops|merged'
+  --cosine-min 0.65 --min-samples 2 2>&1 | grep -E 'faces|clustering|face crops|merge'
 
 echo "[$(date -Is)] warming crops"
 .venv/bin/python src/warm_face_crops.py "$LABEL" --workers 6 2>&1 | tail -2
