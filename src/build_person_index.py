@@ -39,6 +39,10 @@ DEFAULT_BIB_MERGE_SUPPORT = 2
 # identity. The floor keeps a small album from blocklisting real bibs.
 DEFAULT_BIB_STOPWORD_SHARE = 0.01
 DEFAULT_BIB_STOPWORD_FLOOR = 20
+# Share of a number's reads that must belong to its top claimant for it to be
+# somebody's bib. Measured on Redmond: artwork and OCR noise land at 0.02-0.19
+# (2026 at 0.02, 00 at 0.14), real numbers at 0.50-0.99 (200 at 0.75).
+OWNED_BIB_CONCENTRATION = 0.35
 # A face this narrow carries no usable identity: the embedding washes out and
 # sits close to every other blurred face, so admitting them fused unrelated
 # runners into a single 1257-photo "person" (median face width there: 29px).
@@ -336,7 +340,36 @@ def printed_on_every_bib(
         seen_by.update(numbers)
 
     limit = max(floor, int(len(clusters) * max_share))
-    return {number for number, count in seen_by.items() if count > limit}
+    spread = {number for number, count in seen_by.items() if count > limit}
+    if not spread:
+        return set()
+
+    # Being read widely is not enough — #200 turned up in 21 clusters, and
+    # blocklisting it on spread alone deleted a real runner's number. What
+    # separates artwork is having no owner: printed text is read once or twice
+    # under everybody, so no single person holds much of it, while a real bib is
+    # concentrated in the photos of the one runner wearing it.
+    # Per candidate number, how many photos each cluster read it in.
+    support: Dict[str, List[int]] = {n: [] for n in spread}
+    for members in clusters.values():
+        photos_for: Dict[str, set] = {}
+        for i in members:
+            url = faces[i]["source_url"]
+            for item in faces[i].get("near_bibs", []):
+                if not isinstance(item, dict):
+                    continue
+                number = str(item.get("number"))
+                if number in spread:
+                    photos_for.setdefault(number, set()).add(url)
+        for number, urls in photos_for.items():
+            support[number].append(len(urls))
+
+    owned = {
+        number
+        for number, counts in support.items()
+        if counts and max(counts) / sum(counts) >= OWNED_BIB_CONCENTRATION
+    }
+    return spread - owned
 
 
 def build_persons(

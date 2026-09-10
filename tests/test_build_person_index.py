@@ -211,6 +211,27 @@ class TestPrintedBibArtwork(unittest.TestCase):
         ignored = bpi.printed_on_every_bib(faces, clusters)
         self.assertNotIn("682", ignored)
 
+    def test_a_widely_seen_number_with_an_owner_survives(self) -> None:
+        # #200 was read in 21 clusters but 65 photos of one runner. Blocking it
+        # by spread alone deleted that runner's real bib.
+        faces, clusters = self._album([(str(300 + i), 2) for i in range(40)])
+        idx = len(faces)
+
+        # #200's owner holds most of its reads; 2026 is spread thin over everyone.
+        members = []
+        for p in range(30):
+            faces.append(self._face(f"https://x/own-{p}", ["200"]))
+            members.append(idx); idx += 1
+        clusters[len(clusters)] = members
+        for cid in range(25):                   # strays that also read 200 once
+            faces.append(self._face(f"https://x/stray-{cid}", ["200"]))
+            clusters[100 + cid] = [idx]; idx += 1
+
+        ignored = bpi.printed_on_every_bib(faces, clusters)
+
+        self.assertIn("2026", ignored)          # no cluster holds much of it
+        self.assertNotIn("200", ignored)        # 30 of its 55 reads are one person's
+
     def test_small_album_blocks_nothing(self) -> None:
         # The floor stops a handful of people from blocklisting their own bibs.
         faces, clusters = self._album([("682", 2), ("683", 2)])
