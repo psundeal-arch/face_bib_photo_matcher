@@ -16,6 +16,7 @@ import datetime as dt
 import hashlib
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.request import Request, urlopen
@@ -34,6 +35,10 @@ DEFAULT_MIN_SAMPLES = 3
 # them with a ~0.15% chance of fusing unrelated people.
 DEFAULT_BIB_MERGE_SIMILARITY = 0.45
 DEFAULT_BIB_MERGE_SUPPORT = 2
+# A number read for more than this share of people is bib artwork, not anyone's
+# identity. The floor keeps a small album from blocklisting real bibs.
+DEFAULT_BIB_STOPWORD_SHARE = 0.01
+DEFAULT_BIB_STOPWORD_FLOOR = 20
 # A face this narrow carries no usable identity: the embedding washes out and
 # sits close to every other blurred face, so admitting them fused unrelated
 # runners into a single 1257-photo "person" (median face width there: 29px).
@@ -121,7 +126,9 @@ def collect_faces(
     return faces
 
 
-def _vote_bib(member_faces: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+def _vote_bib(
+    member_faces: List[Dict[str, Any]], ignore: Optional[set] = None
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """Pick a person's bib by voting the per-face torso-crop reads across photos.
 
     Ranks by number of distinct photos the number was read under this person's
@@ -135,6 +142,8 @@ def _vote_bib(member_faces: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, An
             if not isinstance(item, dict) or item.get("number") is None:
                 continue
             number = str(item["number"])
+            if ignore and number in ignore:
+                continue
             try:
                 conf = float(item.get("confidence", 0) or 0)
             except Exception:
@@ -230,12 +239,16 @@ def merge_clusters_by_bib(
         if label >= 0:
             members.setdefault(int(label), []).append(i)
 
+    # Text printed on every bib would otherwise be evidence that two strangers
+    # are the same runner.
+    ignored = printed_on_every_bib(faces, members)
+
     centroids: Dict[int, np.ndarray] = {}
     voted: Dict[int, Tuple[str, int]] = {}
     for cid, idx in members.items():
         centroid = norm[idx].mean(axis=0)
         centroids[cid] = centroid / (np.linalg.norm(centroid) + 1e-12)
-        best, _ = _vote_bib([faces[i] for i in idx])
+        best, _ = _vote_bib([faces[i] for i in idx], ignore=ignored)
         if best and int(best["support"]) >= min_support:
             voted[cid] = (str(best["number"]), int(best["support"]))
 
@@ -297,6 +310,35 @@ def _top_bibs(bib_lists: Iterable[List[Any]], limit: int = 3) -> List[Dict[str, 
     return [{"number": n, "confidence": round(c, 2)} for n, c in ranked[:limit]]
 
 
+def printed_on_every_bib(
+    faces: List[Dict[str, Any]],
+    clusters: Dict[int, List[int]],
+    max_share: float = DEFAULT_BIB_STOPWORD_SHARE,
+    floor: int = DEFAULT_BIB_STOPWORD_FLOOR,
+) -> set:
+    """Numbers that are part of the bib artwork rather than anyone's identity.
+
+    Race bibs carry printed text — "Labor Day 2026" on the Redmond bibs — which
+    OCR reads just like the number. A real bib belongs to one runner (a handful
+    at most, if clustering split them), while printed text turns up under
+    everybody: 2026 appeared for 427 of 1616 people, 2025 for 164, against 15
+    for the next number down. Rather than blocklisting years by hand, drop
+    whatever shows up across an implausible share of people.
+    """
+    seen_by = Counter()
+    for members in clusters.values():
+        numbers = {
+            str(item["number"])
+            for i in members
+            for item in faces[i].get("near_bibs", [])
+            if isinstance(item, dict) and item.get("number") is not None
+        }
+        seen_by.update(numbers)
+
+    limit = max(floor, int(len(clusters) * max_share))
+    return {number for number, count in seen_by.items() if count > limit}
+
+
 def build_persons(
     faces: List[Dict[str, Any]],
     labels: np.ndarray,
@@ -308,11 +350,18 @@ def build_persons(
             continue
         clusters.setdefault(label_int, []).append(face_idx)
 
+    ignored_bibs = printed_on_every_bib(faces, clusters)
+    if ignored_bibs:
+        print(f"  ignoring bib artwork: {sorted(ignored_bibs)}", flush=True)
+
     persons: List[Dict[str, Any]] = []
     for members in clusters.values():
         # Representative = highest detection score in the cluster.
         rep_idx = max(members, key=lambda i: faces[i]["det_score"])
         rep = faces[rep_idx]
+        best_bib, bib_candidates = _vote_bib(
+            [faces[i] for i in members], ignore=ignored_bibs
+        )
 
         photos_by_url: Dict[str, Dict[str, Any]] = {}
         for i in members:
@@ -348,8 +397,8 @@ def build_persons(
                 # Legacy: every number seen anywhere in this person's photos (noisy).
                 "bib_numbers": _top_bibs((faces[i]["image_bibs"] for i in members)),
                 # Voted: the number read under THIS person's own face across photos.
-                "bib": _vote_bib([faces[i] for i in members])[0],
-                "bib_candidates": _vote_bib([faces[i] for i in members])[1],
+                "bib": best_bib,
+                "bib_candidates": bib_candidates,
                 "photos": photos,
                 # Transient: index of the representative face, used by the optional
                 # face-crop pass. Removed before serialization.

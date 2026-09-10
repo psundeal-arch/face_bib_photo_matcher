@@ -171,6 +171,62 @@ class TestMinFaceSize(unittest.TestCase):
         self.assertEqual(len(faces), 1)  # older report: size unknown, not dropped
 
 
+class TestPrintedBibArtwork(unittest.TestCase):
+    """Text printed on the bib itself must not become someone's number.
+
+    Redmond bibs read "Labor Day 2026", so 2026 was OCR'd for 427 of 1616
+    people and won outright for 15 of them.
+    """
+
+    def _face(self, url, numbers):
+        return {
+            "source_url": url,
+            "near_bibs": [{"number": n, "confidence": 0.9} for n in numbers],
+        }
+
+    def _album(self, people):
+        """people: list of (bib, count_of_photos); every bib also reads '2026'."""
+        faces = []
+        clusters = {}
+        idx = 0
+        for cid, (bib, photos) in enumerate(people):
+            members = []
+            for p in range(photos):
+                faces.append(self._face(f"https://x/{cid}-{p}", [bib, "2026"]))
+                members.append(idx)
+                idx += 1
+            clusters[cid] = members
+        return faces, clusters
+
+    def test_number_seen_across_everyone_is_dropped(self) -> None:
+        faces, clusters = self._album([(str(100 + i), 3) for i in range(40)])
+        ignored = bpi.printed_on_every_bib(faces, clusters)
+        self.assertIn("2026", ignored)
+        self.assertNotIn("100", ignored)
+
+    def test_a_real_bib_survives_even_when_clustering_split_the_runner(self) -> None:
+        # Same runner broken into 5 clusters all reading 682; still not artwork.
+        people = [("682", 2) for _ in range(5)] + [(str(200 + i), 2) for i in range(35)]
+        faces, clusters = self._album(people)
+        ignored = bpi.printed_on_every_bib(faces, clusters)
+        self.assertNotIn("682", ignored)
+
+    def test_small_album_blocks_nothing(self) -> None:
+        # The floor stops a handful of people from blocklisting their own bibs.
+        faces, clusters = self._album([("682", 2), ("683", 2)])
+        self.assertEqual(bpi.printed_on_every_bib(faces, clusters), set())
+
+    def test_ignored_numbers_cannot_win_the_vote(self) -> None:
+        member_faces = [
+            self._face("https://x/1", ["2026", "682"]),
+            self._face("https://x/2", ["2026", "682"]),
+            self._face("https://x/3", ["2026"]),
+        ]
+        best, cands = bpi._vote_bib(member_faces, ignore={"2026"})
+        self.assertEqual(best["number"], "682")
+        self.assertNotIn("2026", [c["number"] for c in cands])
+
+
 class TestMergeClustersByBib(unittest.TestCase):
     """A shared bib lowers the face bar; it must never remove it.
 
