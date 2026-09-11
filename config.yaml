@@ -44,6 +44,8 @@ website:
   race_cover_images:
     "2026 SU Mother's Day 5k": "2026-su-mothers-day-5k.jpg"
     "2026 Boston Marathon": "2026-boston-marathon.jpg"
+    # Original illustration, no real participants depicted.
+    "Redmond Harvest Half 2026": "2026-redmond-harvest-half.jpg"
   default_race: "2026 SU Mother's Day 5k"
   insightface_det_size: 640
   max_results: 999
