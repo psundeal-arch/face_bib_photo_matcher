@@ -248,6 +248,51 @@ class TestPrintedBibArtwork(unittest.TestCase):
         self.assertNotIn("2026", [c["number"] for c in cands])
 
 
+class TestGiveBibsToOwners(unittest.TestCase):
+    """A number read once off a neighbour must not stick to the wrong runner."""
+
+    def _faces(self, reads):
+        return [
+            {"source_url": f"https://x/{i}", "near_bibs": [{"number": n, "confidence": c} for n, c in r]}
+            for i, r in enumerate(reads)
+        ]
+
+    def _person(self, members, faces):
+        best, cands = bpi._vote_bib([faces[i] for i in members])
+        return {"bib": best, "bib_candidates": cands, "_members": members, "_lost": set()}
+
+    def test_stray_reader_falls_back_to_their_own_number(self) -> None:
+        reads = [[("682", 0.9)]] * 6 + [[("682", 0.95)], [("551", 0.6)]]
+        faces = self._faces(reads)
+        owner = self._person(list(range(6)), faces)
+        neighbour = self._person([6, 7], faces)
+        self.assertEqual(neighbour["bib"]["number"], "682")    # caught it off the owner
+
+        changed = bpi.give_bibs_to_owners([owner, neighbour], faces, set())
+
+        self.assertEqual(changed, 1)
+        self.assertEqual(owner["bib"]["number"], "682")
+        self.assertEqual(neighbour["bib"]["number"], "551")
+
+    def test_stray_with_nothing_else_ends_up_without_a_bib(self) -> None:
+        faces = self._faces([[("682", 0.9)]] * 6 + [[("682", 0.9)]])
+        owner, neighbour = self._person(list(range(6)), faces), self._person([6], faces)
+        bpi.give_bibs_to_owners([owner, neighbour], faces, set())
+        self.assertIsNone(neighbour["bib"])
+
+    def test_two_well_supported_claimants_are_left_alone(self) -> None:
+        # 6 and 4 photos: one runner split by clustering, not a stray read.
+        faces = self._faces([[("682", 0.9)]] * 10)
+        a, b = self._person(list(range(6)), faces), self._person(list(range(6, 10)), faces)
+        self.assertEqual(bpi.give_bibs_to_owners([a, b], faces, set()), 0)
+        self.assertEqual(b["bib"]["number"], "682")
+
+    def test_no_clear_owner_means_no_change(self) -> None:
+        faces = self._faces([[("30", 0.9)]] * 2 + [[("30", 0.9)]])
+        a, b = self._person([0, 1], faces), self._person([2], faces)
+        self.assertEqual(bpi.give_bibs_to_owners([a, b], faces, set()), 0)
+
+
 class TestMergeClustersByBib(unittest.TestCase):
     """A shared bib lowers the face bar; it must never remove it.
 

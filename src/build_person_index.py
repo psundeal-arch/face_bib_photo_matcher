@@ -35,14 +35,22 @@ DEFAULT_MIN_SAMPLES = 3
 # them with a ~0.15% chance of fusing unrelated people.
 DEFAULT_BIB_MERGE_SIMILARITY = 0.45
 DEFAULT_BIB_MERGE_SUPPORT = 2
-# A number read for more than this share of people is bib artwork, not anyone's
-# identity. The floor keeps a small album from blocklisting real bibs.
+# A number read for more than this share of people is a candidate for bib artwork
+# (confirmed only if nobody owns it — see OWNED_BIB_CONCENTRATION). The floor keeps
+# a small album from even considering its own bibs. It is 10, not 20: a running
+# club's shirt logo reads "00" and shows up for ~17 people, under 20.
 DEFAULT_BIB_STOPWORD_SHARE = 0.01
-DEFAULT_BIB_STOPWORD_FLOOR = 20
+DEFAULT_BIB_STOPWORD_FLOOR = 10
 # Share of a number's reads that must belong to its top claimant for it to be
 # somebody's bib. Measured on Redmond: artwork and OCR noise land at 0.02-0.19
 # (2026 at 0.02, 00 at 0.14), real numbers at 0.50-0.99 (200 at 0.75).
 OWNED_BIB_CONCENTRATION = 0.35
+# When one person reads a number in this many photos, it is theirs; anyone else
+# who read it in at most STRAY_BIB_SUPPORT photos caught it from a neighbour's
+# bib at the edge of their torso crop. After the wider crop, 58 of 73 shared
+# numbers had exactly that shape.
+OWNER_BIB_SUPPORT = 5
+STRAY_BIB_SUPPORT = 2
 # A face this narrow carries no usable identity: the embedding washes out and
 # sits close to every other blurred face, so admitting them fused unrelated
 # runners into a single 1257-photo "person" (median face width there: 29px).
@@ -340,8 +348,6 @@ def printed_on_every_bib(
         seen_by.update(numbers)
 
     limit = max(floor, int(len(clusters) * max_share))
-    # >= not >: #00, a running club's shirt logo, was read for exactly as many
-    # people as the limit and slipped through by one.
     spread = {number for number, count in seen_by.items() if count >= limit}
     if not spread:
         return set()
@@ -372,6 +378,46 @@ def printed_on_every_bib(
         if counts and max(counts) / sum(counts) >= OWNED_BIB_CONCENTRATION
     }
     return spread - owned
+
+
+def give_bibs_to_owners(
+    persons: List[Dict[str, Any]], faces: List[Dict[str, Any]], ignored: set
+) -> int:
+    """Take a number away from people who only caught it off a neighbour.
+
+    A torso crop wide enough not to clip a bib also reaches the runner alongside,
+    so a well-photographed runner's number turns up once or twice under the
+    people near them. Those people fall back to their own next candidate, or to
+    no bib. Returns how many people lost a number.
+    """
+    changed = 0
+    for _ in range(5):  # a fallback can itself be someone else's number
+        claims: Dict[str, List[Tuple[int, int]]] = {}
+        for k, person in enumerate(persons):
+            bib = person.get("bib")
+            if bib:
+                claims.setdefault(str(bib["number"]), []).append((int(bib["support"]), k))
+        moved = 0
+        for number, claimants in claims.items():
+            if len(claimants) < 2:
+                continue
+            top = max(support for support, _ in claimants)
+            if top < OWNER_BIB_SUPPORT:
+                continue
+            for support, k in claimants:
+                if support == top or support > STRAY_BIB_SUPPORT:
+                    continue
+                person = persons[k]
+                person["_lost"].add(number)
+                best, candidates = _vote_bib(
+                    [faces[i] for i in person["_members"]], ignore=ignored | person["_lost"]
+                )
+                person["bib"], person["bib_candidates"] = best, candidates
+                moved += 1
+        changed += moved
+        if not moved:
+            break
+    return changed
 
 
 def build_persons(
@@ -438,8 +484,18 @@ def build_persons(
                 # Transient: index of the representative face, used by the optional
                 # face-crop pass. Removed before serialization.
                 "_rep_face_index": rep_idx,
+                # Transient: used to re-vote a person who loses a stray number.
+                "_members": members,
+                "_lost": set(),
             }
         )
+
+    stripped = give_bibs_to_owners(persons, faces, ignored_bibs)
+    if stripped:
+        print(f"  bibs returned to their owners: {stripped}", flush=True)
+    for person in persons:
+        person.pop("_members", None)
+        person.pop("_lost", None)
 
     # Most-photographed people first.
     persons.sort(key=lambda p: (-p["photo_count"], -p["face_count"]))
