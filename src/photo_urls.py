@@ -37,6 +37,22 @@ def photo_download_url(source_url: str) -> str:
     return source_url
 
 
+def photo_scan_url(source_url: str) -> str:
+    """The size to run face detection and OCR on.
+
+    Google originals from a DSLR are 6000x4000; OCR over the whole frame at that
+    size ran one scan to 13 GB and an out-of-memory kill. A 2400px long side keeps
+    faces and bib digits well above what the models need, at a sixth of the pixels.
+    Stored face boxes are paired with this image's size, so crops derived from them
+    stay correct against any other size.
+    """
+    if is_runsignup_photo(source_url):
+        return source_url
+    if is_google_photo(source_url):
+        return f"{source_url}=s2400"
+    return source_url
+
+
 def supports_face_crop(source_url: str) -> bool:
     """Only Google's CDN supports the fcrop64 region-crop parameter."""
     return is_google_photo(source_url)

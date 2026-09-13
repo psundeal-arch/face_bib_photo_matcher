@@ -444,3 +444,16 @@ class TestFaceCropsFromStoredBbox(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPhotoScanUrl(unittest.TestCase):
+    def test_google_is_scanned_at_a_bounded_size(self) -> None:
+        import photo_urls as pu
+        g = "https://lh3.googleusercontent.com/pw/ABC123"
+        self.assertEqual(pu.photo_scan_url(g), g + "=s2400")
+        self.assertEqual(pu.photo_download_url(g), g + "=d")  # downloads stay original
+
+    def test_runsignup_is_scanned_as_is(self) -> None:
+        import photo_urls as pu
+        r = "https://rsu-photos-v2-v2prod.s3.amazonaws.com/large_v3/race_1_2_abc.jpg"
+        self.assertEqual(pu.photo_scan_url(r), r)
