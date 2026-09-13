@@ -23,6 +23,7 @@ from typing import Any, Dict, Tuple
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from photo_urls import photo_download_url  # noqa: E402
 from face_scanner import (  # noqa: E402
     assign_face_ids_in_place,
     build_face_index,
@@ -45,7 +46,10 @@ def _face_app(provider: str):
 
 def _scan_one(i: int, url: str, enable_bib_ocr: bool, provider: str) -> dict:
     try:
-        data = urlopen(Request(url, headers=UA), timeout=60).read()
+        # Download the full-size variant: a bare Google Photos URL serves a small
+        # preview, far too low-resolution for faces and bibs. The report keeps
+        # the bare URL, from which every other size is derived.
+        data = urlopen(Request(photo_download_url(url), headers=UA), timeout=120).read()
         tf = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
         tf.write(data)
         tf.close()
