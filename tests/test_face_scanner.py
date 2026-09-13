@@ -124,3 +124,21 @@ class TestTruncatedBibReads(unittest.TestCase):
         wide = fs._crop_torso_region(img, bbox, width_scale=1.0)
         self.assertEqual(tight.shape[1], 80)
         self.assertEqual(wide.shape[1], 120)
+
+
+class TestLetteredBibs(unittest.TestCase):
+    """Relay bibs are team letter + runner number; the letter is part of the bib."""
+
+    def test_regex_keeps_the_team_letter(self) -> None:
+        self.assertEqual(fs.BIB_RE.findall("A04 MASTER"), ["A04"])
+        self.assertEqual(fs.BIB_RE.findall("e02"), ["e02"])
+        self.assertEqual(fs.BIB_RE.findall("Labor Day 2026"), ["2026"])
+
+    def test_letters_glued_to_a_word_are_not_a_bib(self) -> None:
+        self.assertEqual(fs.BIB_RE.findall("SU2026"), [])
+
+    def test_number_missing_its_team_letter_is_dropped(self) -> None:
+        self.assertEqual(fs._drop_truncated_reads({"04": 0.9, "A04": 0.8}), {"A04": 0.8})
+
+    def test_different_teams_same_runner_number_both_kept(self) -> None:
+        self.assertEqual(set(fs._drop_truncated_reads({"A04": 0.9, "E04": 0.8})), {"A04", "E04"})

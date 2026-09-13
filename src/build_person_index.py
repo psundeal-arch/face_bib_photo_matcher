@@ -15,6 +15,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -79,14 +80,23 @@ def _download_url(source_url: str) -> str:
 
 
 def collect_faces(
-    report: Dict[str, Any], det_min: float, min_face_px: int = DEFAULT_MIN_FACE_PX
+    report: Dict[str, Any],
+    det_min: float,
+    min_face_px: int = DEFAULT_MIN_FACE_PX,
+    bib_pattern: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Flatten report images into face records that pass the quality filter.
 
     det_score says "this is a face", not "this face is identifiable"; the size
     check is what keeps unrecognisable faces out (see DEFAULT_MIN_FACE_PX).
     Reports without stored bboxes skip the size check.
+
+    `bib_pattern` (a full-match regex) keeps only readings in the race's bib
+    format — e.g. ``[A-Z]\\d{2}`` for a relay numbered A04, E02. Filtering here,
+    where reads enter the index, keeps voting, bib merging and the artwork and
+    ownership rules all working from the same readings.
     """
+    bib_re = re.compile(bib_pattern) if bib_pattern else None
     faces: List[Dict[str, Any]] = []
     images = report.get("images", [])
     if not isinstance(images, list):
@@ -117,6 +127,13 @@ def collect_faces(
             if bbox and min_face_px > 0 and (float(bbox[2]) - float(bbox[0])) < min_face_px:
                 continue
             near_bibs = face.get("bib_numbers_near_face", [])
+            if not isinstance(near_bibs, list):
+                near_bibs = []
+            if bib_re is not None:
+                near_bibs = [
+                    item for item in near_bibs
+                    if isinstance(item, dict) and bib_re.fullmatch(str(item.get("number", "")))
+                ]
             faces.append(
                 {
                     "embedding": np.asarray(emb, dtype=np.float32),
@@ -125,7 +142,7 @@ def collect_faces(
                     "image_name": str(image_name),
                     "image_bibs": image_bibs,
                     # Numbers OCR'd from the torso crop directly under THIS face.
-                    "near_bibs": near_bibs if isinstance(near_bibs, list) else [],
+                    "near_bibs": near_bibs,
                     # Absent in reports scanned before bbox was persisted; the
                     # crop pass falls back to re-detecting when these are None.
                     "bbox": bbox,
@@ -679,9 +696,10 @@ def build_person_index(
     provider_mode: str = "auto",
     bib_merge: bool = True,
     min_face_px: int = DEFAULT_MIN_FACE_PX,
+    bib_pattern: Optional[str] = None,
 ) -> Dict[str, Any]:
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    faces = collect_faces(report, det_min=det_min, min_face_px=min_face_px)
+    faces = collect_faces(report, det_min=det_min, min_face_px=min_face_px, bib_pattern=bib_pattern)
 
     bib_merges = 0
     if faces:
@@ -719,6 +737,7 @@ def build_person_index(
             "face_crops": bool(face_crops),
             "bib_merge": bool(bib_merge),
             "min_face_px": min_face_px,
+            "bib_pattern": bib_pattern,
         },
         "person_count": len(persons),
         "faces_considered": len(faces),
@@ -739,6 +758,7 @@ def build_merged_index(
     provider_mode: str = "auto",
     bib_merge: bool = True,
     min_face_px: int = DEFAULT_MIN_FACE_PX,
+    bib_pattern: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Cluster every report together so one person spans albums.
 
@@ -751,7 +771,7 @@ def build_merged_index(
     sources: List[Dict[str, Any]] = []
     for report_path in report_files:
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        found = collect_faces(report, det_min=det_min, min_face_px=min_face_px)
+        found = collect_faces(report, det_min=det_min, min_face_px=min_face_px, bib_pattern=bib_pattern)
         faces.extend(found)
         album = report.get("album", {}) if isinstance(report.get("album"), dict) else {}
         sources.append(
@@ -801,6 +821,7 @@ def build_merged_index(
             "face_crops": bool(face_crops),
             "bib_merge": bool(bib_merge),
             "min_face_px": min_face_px,
+            "bib_pattern": bib_pattern,
             "merged": True,
         },
         "person_count": len(persons),
@@ -811,6 +832,25 @@ def build_merged_index(
         "bib_merges": bib_merges,
         "persons": persons,
     }
+
+
+BIB_PATTERN_FILE = "bib_pattern.txt"
+
+
+def race_bib_pattern(report_files: List[Path]) -> Optional[str]:
+    """A race's bib format, kept beside its reports so every rebuild applies it.
+
+    Passing --bib-pattern by hand is easy to forget on a later rebuild, and the
+    index would quietly fall back to accepting any number.
+    """
+    for directory in dict.fromkeys(p.parent for p in report_files):
+        candidate = directory / BIB_PATTERN_FILE
+        if candidate.is_file():
+            pattern = candidate.read_text(encoding="utf-8").strip()
+            if pattern:
+                re.compile(pattern)  # fail loudly on a typo rather than filter nothing
+                return pattern
+    return None
 
 
 def persons_sidecar_path(report_path: Path) -> Path:
@@ -827,6 +867,7 @@ def run(
     merge_out: Optional[Path] = None,
     bib_merge: bool = True,
     min_face_px: int = DEFAULT_MIN_FACE_PX,
+    bib_pattern: Optional[str] = None,
 ) -> int:
     report_files: List[Path] = []
     for path in paths:
@@ -843,6 +884,11 @@ def run(
         print("No report files to process.")
         return 2
 
+    if bib_pattern is None:
+        bib_pattern = race_bib_pattern(report_files)
+    if bib_pattern:
+        print(f"  bib format: {bib_pattern}", flush=True)
+
     if merge_out is not None:
         index = build_merged_index(
             report_files,
@@ -853,6 +899,7 @@ def run(
             provider_mode=provider_mode,
             bib_merge=bib_merge,
             min_face_px=min_face_px,
+            bib_pattern=bib_pattern,
         )
         merge_out.parent.mkdir(parents=True, exist_ok=True)
         tmp = merge_out.with_suffix(".tmp")
@@ -876,6 +923,7 @@ def run(
                 provider_mode=provider_mode,
                 bib_merge=bib_merge,
                 min_face_px=min_face_px,
+                bib_pattern=bib_pattern,
             )
         except Exception as exc:
             print(f"ERROR: failed to process {report_path.name}: {exc}")
@@ -916,6 +964,11 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         help="Ignore faces narrower than this; they carry no usable identity (0 disables)",
     )
     parser.add_argument(
+        "--bib-pattern",
+        default=None,
+        help=r"Keep only bib readings that fully match this regex, e.g. '[A-Z]\d{2}' for bibs like A04",
+    )
+    parser.add_argument(
         "--no-bib-merge",
         action="store_true",
         help="Do not rejoin clusters that share a confirmed bib and look alike",
@@ -943,6 +996,7 @@ def main() -> int:
         merge_out=Path(args.merge_out) if args.merge_out else None,
         bib_merge=not args.no_bib_merge,
         min_face_px=args.min_face_px,
+        bib_pattern=args.bib_pattern,
     )
 
 

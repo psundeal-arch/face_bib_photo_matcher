@@ -40,7 +40,9 @@ try:
 except Exception:  # pragma: no cover - runtime dependency guard
     FaceAnalysis = None
 
-BIB_RE = re.compile(r"\b\d{2,5}\b")
+# An optional leading letter: relay bibs are team letter + runner number (A04,
+# E02). Digits alone turned A02, B02 and E02 into the same "02".
+BIB_RE = re.compile(r"\b[A-Za-z]?\d{2,5}\b")
 DEFAULT_INSIGHTFACE_MODEL_NAME = "buffalo_l"
 DEFAULT_INSIGHTFACE_PROVIDER = "auto"
 DEFAULT_OCR_MIN_SCORE = 0.45
@@ -173,13 +175,21 @@ def _drop_truncated_reads(reads: Dict[str, float]) -> Dict[str, float]:
     """Discard a number that is only the start of another number read here.
 
     A crop that clips the bib produces a confident wrong answer: bib 224 cut off
-    at the crop edge reads "22" at score 1.00. Reading a wider crop as well
-    surfaces both, and the longer one is the real number.
+    at the crop edge reads "22" at score 1.00, and relay bib A04 missing its
+    team letter reads "04". Reading a wider crop as well surfaces both, and the
+    longer one is the real number.
     """
     out = dict(reads)
     for short in list(out):
-        if any(long != short and long.startswith(short) for long in reads):
-            del out[short]
+        for long in reads:
+            if long == short:
+                continue
+            clipped_end = long.startswith(short)
+            # "04" read off bib A04 with the team letter cut off
+            clipped_letter = long[0].isalpha() and long[1:] == short
+            if clipped_end or clipped_letter:
+                del out[short]
+                break
     return out
 
 
@@ -288,6 +298,7 @@ def _ocr_bib_candidates(image_bgr: np.ndarray, min_score: float = OCR_MIN_SCORE)
             if not text or score < min_score:
                 continue
             for match in BIB_RE.findall(text):
+                match = match.upper()
                 best = out.get(match, -1.0)
                 if score > best:
                     out[match] = score

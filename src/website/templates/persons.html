@@ -19,7 +19,7 @@
         <p class="people-count">{{ person_count }} distinct people <span class="ai-guessed">(AI guessed)</span></p>
         {% if person_count > 0 %}
         <div class="people-search">
-          <input type="search" id="bibSearch" placeholder="Search by bib number…" autocomplete="off" inputmode="numeric" />
+          <input type="search" id="bibSearch" placeholder="Search by bib number…" autocomplete="off" autocapitalize="characters" />
           <span id="bibSearchCount" class="people-search-count"></span>
         </div>
         {% endif %}
@@ -127,9 +127,7 @@
         });
 
         // A share link carries the picks in the URL itself — nothing is stored
-        // server-side. Pids in one race share a report stem, so the stem is
-        // written once and only the person numbers follow: "<stem>~2.6.10".
-        // Pids in one race share a report stem, so the stem is written once and
+        // server-side. Pids in one race share a report stem, so the stem is written once and
         // the per-person ids follow: "<stem>~<id>.<id>". The id part is treated
         // as opaque — it changed format once already, and a decoder that assumes
         // its shape silently produces empty links.
@@ -197,7 +195,7 @@
         }
 
         function apply() {
-          var q = input.value.trim();
+          var q = input.value.trim().toUpperCase();
           var set = activeSet();
           var limitToSet = sharedMode || favOnly;
           var shown = 0;

@@ -36,6 +36,7 @@ website:
     # holds only the merged sidecar, not reports. The per-location reports stay
     # on disk (the merge reads them) but are not exposed as galleries.
     "Redmond Harvest Half 2026": reports_redmond_all
+    "2026 8hr Relay": reports_2026_8hr_relay
   # Optional: race cover images shown on website home cover page.
   # Value can be:
   # - a file name under src/website/static/images (e.g. "boston-2026.jpg")

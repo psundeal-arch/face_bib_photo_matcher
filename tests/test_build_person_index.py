@@ -457,3 +457,30 @@ class TestPhotoScanUrl(unittest.TestCase):
         import photo_urls as pu
         r = "https://rsu-photos-v2-v2prod.s3.amazonaws.com/large_v3/race_1_2_abc.jpg"
         self.assertEqual(pu.photo_scan_url(r), r)
+
+
+class TestRaceBibPattern(unittest.TestCase):
+    def _report(self, numbers):
+        return {"images": [{
+            "status": "ok", "source_url": "https://x/p.jpg", "file_name": "p.jpg",
+            "faces": [{"embedding": [1.0, 0.0], "det_score": 0.9,
+                       "bib_numbers_near_face": [{"number": n, "confidence": 0.9} for n in numbers]}],
+        }]}
+
+    def test_only_readings_in_the_race_format_are_kept(self) -> None:
+        faces = bpi.collect_faces(self._report(["A04", "04", "2026", "E02"]), det_min=0.6,
+                                  bib_pattern=r"[A-Z]\d{2}")
+        self.assertEqual([b["number"] for b in faces[0]["near_bibs"]], ["A04", "E02"])
+
+    def test_no_pattern_keeps_everything(self) -> None:
+        faces = bpi.collect_faces(self._report(["A04", "2026"]), det_min=0.6)
+        self.assertEqual(len(faces[0]["near_bibs"]), 2)
+
+    def test_pattern_file_beside_the_reports_is_found(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "album.json"
+            report.write_text("{}")
+            self.assertIsNone(bpi.race_bib_pattern([report]))
+            (Path(d) / bpi.BIB_PATTERN_FILE).write_text("[A-Z]\\d{2}\n")
+            self.assertEqual(bpi.race_bib_pattern([report]), r"[A-Z]\d{2}")
