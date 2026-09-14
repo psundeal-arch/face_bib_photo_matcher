@@ -131,10 +131,14 @@ def collect_faces(
             if not isinstance(near_bibs, list):
                 near_bibs = []
             if bib_re is not None:
-                near_bibs = [
-                    item for item in near_bibs
-                    if isinstance(item, dict) and bib_re.fullmatch(str(item.get("number", "")))
-                ]
+                fitted = []
+                for item in near_bibs:
+                    if not isinstance(item, dict):
+                        continue
+                    number = _fit_bib_format(str(item.get("number", "")), bib_re)
+                    if number:
+                        fitted.append(item if number == item.get("number") else {**item, "number": number})
+                near_bibs = fitted
             if division_rules:
                 mapped = []
                 for item in near_bibs:
@@ -880,21 +884,47 @@ def build_merged_index(
 
 
 BIB_PATTERN_FILE = "bib_pattern.txt"
-DIVISIONS_FILE = "divisions.json"
+DIVISIONS_FILE = "divisions.txt"
 
 
 def race_divisions(report_files: List[Path]) -> Optional[List[Tuple[str, str]]]:
     """A race's division keywords, kept beside its reports like bib_pattern.txt.
 
-    The file is an ordered list of [keyword, division] pairs matched against the
-    text printed under the bib — order matters, e.g. "MIX" before "OPEN" so
-    "OPEN-MIX" is not taken for Open.
+    One rule per line, ``KEYWORD = Division``, matched in order against the text
+    printed under the bib — so "MIX = Open Mix" must come before "OPEN = Open",
+    or OPEN-MIX would be taken for Open. Not a .json file: every tool that lists
+    a race's reports globs *.json.
     """
     for directory in dict.fromkeys(p.parent for p in report_files):
         candidate = directory / DIVISIONS_FILE
-        if candidate.is_file():
-            rules = json.loads(candidate.read_text(encoding="utf-8"))
-            return [(str(keyword).upper(), str(name)) for keyword, name in rules]
+        if not candidate.is_file():
+            continue
+        rules = []
+        for line in candidate.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            keyword, sep, name = line.partition("=")
+            if not sep or not keyword.strip() or not name.strip():
+                raise ValueError(f"{candidate}: expected 'KEYWORD = Division', got {line!r}")
+            rules.append((keyword.strip().upper(), name.strip()))
+        return rules or None
+    return None
+
+
+# Leading characters OCR reads as a look-alike digit. Only the confusion that has
+# actually occurred: team I's bibs (I06) read as "106". Deliberately not 2->Z
+# and the like — "202" is usually a scrap of a printed year, not bib Z02.
+LEADING_LOOKALIKES = {"1": "I"}
+
+
+def _fit_bib_format(number: str, bib_re: "re.Pattern[str]") -> Optional[str]:
+    """The reading as the race's bib format, correcting a look-alike first character."""
+    if bib_re.fullmatch(number):
+        return number
+    letter = LEADING_LOOKALIKES.get(number[:1])
+    if letter and bib_re.fullmatch(letter + number[1:]):
+        return letter + number[1:]
     return None
 
 

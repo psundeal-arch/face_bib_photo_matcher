@@ -472,6 +472,16 @@ class TestRaceBibPattern(unittest.TestCase):
                                   bib_pattern=r"[A-Z]\d{2}")
         self.assertEqual([b["number"] for b in faces[0]["near_bibs"]], ["A04", "E02"])
 
+    def test_team_i_read_as_a_one_is_corrected(self) -> None:
+        # Bib I06: the I and the digit 1 are nearly identical in the bib font.
+        faces = bpi.collect_faces(self._report(["106", "I07", "202", "195x"]), det_min=0.6,
+                                  bib_pattern=r"[A-Z]\d{2}")
+        self.assertEqual([b["number"] for b in faces[0]["near_bibs"]], ["I06", "I07"])
+
+    def test_lookalikes_only_apply_when_a_format_is_declared(self) -> None:
+        faces = bpi.collect_faces(self._report(["106"]), det_min=0.6)
+        self.assertEqual([b["number"] for b in faces[0]["near_bibs"]], ["106"])
+
     def test_no_pattern_keeps_everything(self) -> None:
         faces = bpi.collect_faces(self._report(["A04", "2026"]), det_min=0.6)
         self.assertEqual(len(faces[0]["near_bibs"]), 2)
@@ -536,3 +546,24 @@ class TestDivisions(unittest.TestCase):
         emb = np.vstack([f["embedding"] for f in faces])
         labels, merges = bpi.merge_clusters_by_bib(faces, np.array([0, 0, 1, 1]), emb)
         self.assertEqual(merges, 0)
+
+
+class TestDivisionsFile(unittest.TestCase):
+    def test_rules_are_read_in_order(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "album.json"
+            report.write_text("{}")
+            (Path(d) / bpi.DIVISIONS_FILE).write_text(
+                "# checked in order\nMIX = Open Mix\nmast = Master\n\nOPEN = Open\n")
+            self.assertEqual(bpi.race_divisions([report]),
+                             [("MIX", "Open Mix"), ("MAST", "Master"), ("OPEN", "Open")])
+
+    def test_malformed_line_fails_loudly(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "album.json"
+            report.write_text("{}")
+            (Path(d) / bpi.DIVISIONS_FILE).write_text("MIX Open Mix\n")
+            with self.assertRaises(ValueError):
+                bpi.race_divisions([report])
