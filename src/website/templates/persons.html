@@ -22,6 +22,17 @@
           <input type="search" id="bibSearch" placeholder="Search by bib number…" autocomplete="off" autocapitalize="characters" />
           <span id="bibSearchCount" class="people-search-count"></span>
         </div>
+        {% set divisions = persons | map(attribute='division') | select | unique | sort | list %}
+        {% if divisions %}
+        <div class="people-divisions" role="group" aria-label="Division">
+          <button type="button" class="people-division is-on" data-division="" aria-pressed="true">All</button>
+          {% for d in divisions %}
+          <button type="button" class="people-division" data-division="{{ d }}" aria-pressed="false">
+            {{ d }} <span class="people-division-count">{{ persons | selectattr('division', 'equalto', d) | list | length }}</span>
+          </button>
+          {% endfor %}
+        </div>
+        {% endif %}
         {% endif %}
       </div>
 
@@ -55,6 +66,7 @@
           class="person-card"
           href="person?race_label={{ race_label | urlencode }}&amp;pid={{ p.pid | urlencode }}"
           data-bib="{{ p.bib.number if p.bib else '' }}"
+          data-division="{{ p.division or '' }}"
           data-pid="{{ p.pid }}"
         >
           <div class="person-frame">
@@ -85,7 +97,7 @@
             <div class="person-hover">
               <span class="person-hover-cta">View photos &#8594;</span>
               {% if p.bib %}
-              <span class="person-hover-bib">#{{ p.bib.number }} &middot; {{ p.bib.support }} photo{{ '' if p.bib.support == 1 else 's' }}</span>
+              <span class="person-hover-bib">#{{ p.bib.number }}{% if p.division %} &middot; {{ p.division }}{% endif %} &middot; {{ p.bib.support }} photo{{ '' if p.bib.support == 1 else 's' }}</span>
               {% endif %}
             </div>
             {% if p.bib %}
@@ -194,6 +206,20 @@
           return sharedMode ? shared : favorites;
         }
 
+        var division = "";
+        var divisionButtons = Array.from(document.querySelectorAll(".people-division"));
+        divisionButtons.forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            division = btn.getAttribute("data-division") || "";
+            divisionButtons.forEach(function (b) {
+              var on = b === btn;
+              b.classList.toggle("is-on", on);
+              b.setAttribute("aria-pressed", on ? "true" : "false");
+            });
+            apply();
+          });
+        });
+
         function apply() {
           var q = input.value.trim().toUpperCase();
           var set = activeSet();
@@ -202,12 +228,13 @@
           cards.forEach(function (c) {
             var bib = c.getAttribute("data-bib") || "";
             var inSet = set.has(c.getAttribute("data-pid"));
-            var ok = (!q || bib.indexOf(q) === 0) && (!limitToSet || inSet);
+            var inDivision = !division || c.getAttribute("data-division") === division;
+            var ok = (!q || bib.indexOf(q) === 0) && (!limitToSet || inSet) && inDivision;
             c.hidden = !ok;
             if (ok) shown++;
           });
           favCountEl.textContent = String(set.size);
-          if (q || limitToSet) {
+          if (q || limitToSet || division) {
             countEl.textContent = shown + " match" + (shown === 1 ? "" : "es");
           } else {
             countEl.textContent = "";

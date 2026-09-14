@@ -484,3 +484,55 @@ class TestRaceBibPattern(unittest.TestCase):
             self.assertIsNone(bpi.race_bib_pattern([report]))
             (Path(d) / bpi.BIB_PATTERN_FILE).write_text("[A-Z]\\d{2}\n")
             self.assertEqual(bpi.race_bib_pattern([report]), r"[A-Z]\d{2}")
+
+
+class TestDivisions(unittest.TestCase):
+    """The relay reuses team letters across divisions, so B03 in Master and B03
+    in Open are two different runners."""
+
+    RULES = [("MIX", "Open Mix"), ("MAST", "Master"), ("STER", "Master"), ("OPEN", "Open")]
+
+    def _report(self, reads):
+        return {"images": [{
+            "status": "ok", "source_url": "https://x/p.jpg", "file_name": "p.jpg",
+            "faces": [{"embedding": [1.0, 0.0], "det_score": 0.9,
+                       "bib_numbers_near_face": [{"number": n, "confidence": 0.9, "label": l} for n, l in reads]}],
+        }]}
+
+    def test_labels_map_to_divisions_in_rule_order(self) -> None:
+        faces = bpi.collect_faces(
+            self._report([("A01", "OPEN-MIX"), ("A02", "OPEN"), ("A03", "STER"), ("A04", None)]),
+            det_min=0.6, division_rules=self.RULES)
+        got = {b["number"]: b.get("division") for b in faces[0]["near_bibs"]}
+        self.assertEqual(got, {"A01": "Open Mix", "A02": "Open", "A03": "Master", "A04": None})
+
+    def test_division_comes_from_the_persons_own_number(self) -> None:
+        member = [{"source_url": "u", "near_bibs": [
+            {"number": "B03", "division": "Master"}, {"number": "B03", "division": "Master"},
+            {"number": "C07", "division": "Open"}]}]
+        self.assertEqual(bpi._vote_division(member, "B03"), "Master")
+        self.assertIsNone(bpi._vote_division(member, "Z99"))
+
+    def _claimant(self, members, faces, division):
+        best, cands = bpi._vote_bib([faces[i] for i in members])
+        return {"bib": best, "bib_candidates": cands, "division": division,
+                "_members": members, "_lost": set()}
+
+    def test_same_number_in_another_division_keeps_it(self) -> None:
+        faces = [{"source_url": f"https://x/{i}", "near_bibs": [{"number": "B03", "confidence": 0.9}]}
+                 for i in range(7)]
+        master = self._claimant(list(range(6)), faces, "Master")
+        open_runner = self._claimant([6], faces, "Open")
+        self.assertEqual(bpi.give_bibs_to_owners([master, open_runner], faces, set()), 0)
+        self.assertEqual(open_runner["bib"]["number"], "B03")
+
+    def test_same_number_different_divisions_never_merge(self) -> None:
+        def face(url, emb, division):
+            return {"embedding": np.asarray(emb, dtype=np.float32), "source_url": url,
+                    "near_bibs": [{"number": "B03", "confidence": 0.9, "division": division}]}
+        a, b = [1.0, 0.0], [0.6, 0.8]   # alike enough to merge on a shared bib
+        faces = [face("u1", a, "Master"), face("u2", a, "Master"),
+                 face("u3", b, "Open"), face("u4", b, "Open")]
+        emb = np.vstack([f["embedding"] for f in faces])
+        labels, merges = bpi.merge_clusters_by_bib(faces, np.array([0, 0, 1, 1]), emb)
+        self.assertEqual(merges, 0)

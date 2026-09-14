@@ -150,14 +150,15 @@ def _encoding_hash(encoding: np.ndarray) -> str:
     return hashlib.sha256(rounded.tobytes()).hexdigest()
 
 
-def _crop_torso_region(
-    img: np.ndarray,
+def _torso_box(
+    img_shape: Tuple[int, ...],
     bbox: Tuple[int, int, int, int],
     width_scale: float = 0.5,
     height_scale: float = 3.2,
-) -> Optional[np.ndarray]:
+) -> Optional[Tuple[int, int, int, int]]:
+    """(x1, y1, x2, y2) of the torso crop below a face, or None if it is empty."""
     top, right, bottom, left = bbox
-    h, w = img.shape[:2]
+    h, w = img_shape[:2]
     face_w = max(1, right - left)
     face_h = max(1, bottom - top)
 
@@ -168,6 +169,19 @@ def _crop_torso_region(
 
     if y2 <= y1 or x2 <= x1:
         return None
+    return x1, y1, x2, y2
+
+
+def _crop_torso_region(
+    img: np.ndarray,
+    bbox: Tuple[int, int, int, int],
+    width_scale: float = 0.5,
+    height_scale: float = 3.2,
+) -> Optional[np.ndarray]:
+    box = _torso_box(img.shape, bbox, width_scale, height_scale)
+    if box is None:
+        return None
+    x1, y1, x2, y2 = box
     return img[y1:y2, x1:x2]
 
 
@@ -266,7 +280,59 @@ def _extract_text_score(item: Any) -> Tuple[Optional[str], float]:
     return None, 0.0
 
 
+_LABEL_CLEAN_RE = re.compile(r"[^A-Z0-9-]")
+
+
+def _line_box(item: Any) -> Optional[Tuple[float, float, float, float]]:
+    """(x0, y0, x1, y1) of a RapidOCR line, whose first element is its 4 corners."""
+    if not isinstance(item, (list, tuple)) or not item or not isinstance(item[0], (list, tuple)):
+        return None
+    try:
+        xs = [float(pt[0]) for pt in item[0]]
+        ys = [float(pt[1]) for pt in item[0]]
+    except Exception:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _label_below(
+    box: Optional[Tuple[float, float, float, float]],
+    lines: Sequence[Tuple[str, float, Optional[Tuple[float, float, float, float]]]],
+) -> Optional[str]:
+    """The text printed directly under a bib number, e.g. a relay's division.
+
+    The 8hr Relay reuses team letters across divisions (a MASTER and an OPEN
+    runner can both be B03), so the word under the number is part of who the
+    runner is. Kept raw here; a race maps it to a division when indexing.
+    """
+    if box is None:
+        return None
+    x0, _y0, x1, y1 = box
+    height = max(1.0, box[3] - box[1])
+    centre = (x0 + x1) / 2
+    best: Optional[Tuple[float, str]] = None
+    for text, _score, other in lines:
+        if other is None or other is box or BIB_RE.fullmatch(text.strip()):
+            continue
+        ox0, oy0, ox1, _oy1 = other
+        if oy0 < y1 - height * 0.3 or oy0 > y1 + height * 1.6:
+            continue
+        if ox1 < centre - height * 2.5 or ox0 > centre + height * 2.5:
+            continue
+        gap = oy0 - y1
+        if best is None or gap < best[0]:
+            best = (gap, text)
+    if best is None:
+        return None
+    return _LABEL_CLEAN_RE.sub("", best[1].upper()) or None
+
+
 def _ocr_bib_candidates(image_bgr: np.ndarray, min_score: float = OCR_MIN_SCORE) -> Dict[str, float]:
+    return {number: read["confidence"] for number, read in _ocr_bib_reads(image_bgr, min_score).items()}
+
+
+def _ocr_bib_reads(image_bgr: np.ndarray, min_score: float = OCR_MIN_SCORE) -> Dict[str, Dict[str, Any]]:
+    """Bib numbers in an image, each with its score, x centre and label below."""
     engine = _get_ocr_engine()
     if engine is None:
         return {}
@@ -290,18 +356,29 @@ def _ocr_bib_candidates(image_bgr: np.ndarray, min_score: float = OCR_MIN_SCORE)
     if not variants:
         variants = [gray, th2]
 
-    out: Dict[str, float] = {}
+    out: Dict[str, Dict[str, Any]] = {}
     for var in variants:
-        raw_result = engine(var)
-        for line in _extract_rapidocr_lines(raw_result):
+        lines = []
+        for line in _extract_rapidocr_lines(engine(var)):
             text, score = _extract_text_score(line)
-            if not text or score < min_score:
+            if text:
+                lines.append((text, score, _line_box(line)))
+        for text, score, box in lines:
+            if score < min_score:
                 continue
             for match in BIB_RE.findall(text):
                 match = match.upper()
-                best = out.get(match, -1.0)
-                if score > best:
-                    out[match] = score
+                label = _label_below(box, lines)
+                seen = out.get(match)
+                if seen is not None and score <= seen["confidence"]:
+                    if seen["label"] is None and label:
+                        seen["label"] = label
+                    continue
+                out[match] = {
+                    "confidence": score,
+                    "label": label or (seen["label"] if seen else None),
+                    "cx": (box[0] + box[2]) / 2 if box else None,
+                }
     return out
 
 
@@ -422,24 +499,37 @@ def process_image(
         if enable_bib_ocr:
             # Two crops: the tight one keeps a neighbour's bib out, the wider one
             # catches a number the tight crop clips (see _drop_truncated_reads).
-            local_scores: Dict[str, float] = {}
+            face_w = max(1, right - left)
+            face_cx = (left + right) / 2
+            local: Dict[str, Dict[str, Any]] = {}
             for width_scale in TORSO_WIDTH_SCALES:
-                torso = _crop_torso_region(
-                    bgr, (top, right, bottom, left), width_scale=width_scale
-                )
-                if torso is None or torso.size == 0:
+                crop_box = _torso_box(bgr.shape, (top, right, bottom, left), width_scale=width_scale)
+                if crop_box is None:
                     continue
-                for num, conf in _ocr_bib_candidates(torso).items():
-                    if conf > local_scores.get(num, -1.0):
-                        local_scores[num] = conf
-            local_scores = _drop_truncated_reads(local_scores)
+                x1, y1, x2, y2 = crop_box
+                for num, read in _ocr_bib_reads(bgr[y1:y2, x1:x2]).items():
+                    seen = local.get(num)
+                    label = read["label"] or (seen or {}).get("label")
+                    if seen is None or read["confidence"] > seen["confidence"]:
+                        # Where the bib sits across the body, in face widths from the
+                        # face centre: a neighbour's bib reads well off to one side.
+                        dx = None if read["cx"] is None else round((x1 + read["cx"] - face_cx) / face_w, 2)
+                        local[num] = {"confidence": read["confidence"], "label": label, "dx": dx}
+                    elif label:
+                        seen["label"] = label
+            kept = _drop_truncated_reads({num: r["confidence"] for num, r in local.items()})
 
             face_bibs: List[Dict[str, object]] = []
-            if local_scores:
-                for num, conf in local_scores.items():
+            if kept:
+                for num, conf in kept.items():
                     if conf > bib_scores.get(num, -1.0):
                         bib_scores[num] = conf
-                    face_bibs.append({"number": num, "confidence": round(conf, 2)})
+                    item: Dict[str, object] = {"number": num, "confidence": round(conf, 2)}
+                    if local[num]["label"]:
+                        item["label"] = local[num]["label"]
+                    if local[num]["dx"] is not None:
+                        item["dx"] = local[num]["dx"]
+                    face_bibs.append(item)
             entry["bib_numbers_near_face"] = sorted(
                 face_bibs,
                 key=lambda x: (-float(x["confidence"]), str(x["number"])),

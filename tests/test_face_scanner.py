@@ -81,7 +81,11 @@ class TestFaceScanner(unittest.TestCase):
 
         fake_img = np.zeros((80, 120, 3), dtype=np.uint8)
         fake_cv2 = types.SimpleNamespace(imread=lambda _: fake_img)
-        with patch.object(fs, "cv2", fake_cv2), patch.object(fs, "_ocr_bib_candidates", return_value={}):
+        # Face spans x 10..40, so a bib centred at x 25 sits under the face (dx 0).
+        read = {"A04": {"confidence": 0.9, "label": "MASTER", "cx": 25.0}}
+        with patch.object(fs, "cv2", fake_cv2), \
+                patch.object(fs, "_ocr_bib_candidates", return_value={}), \
+                patch.object(fs, "_ocr_bib_reads", return_value=read):
             result = fs.process_image(Path("/tmp/fake.jpg"), FakeFaceApp(), enable_bib_ocr=True)
 
         self.assertEqual(result["status"], "ok")
@@ -89,8 +93,8 @@ class TestFaceScanner(unittest.TestCase):
         self.assertEqual(len(result["faces"]), 1)
         self.assertIn("face_hash", result["faces"][0])
         self.assertIn("_embedding", result["faces"][0])
-        self.assertIn("bib_numbers_near_face", result["faces"][0])
-        self.assertEqual(result["bib_numbers"], [])
+        bibs = result["faces"][0]["bib_numbers_near_face"]
+        self.assertEqual([(b["number"], b["label"], b["dx"]) for b in bibs], [("A04", "MASTER", 0.0)])
 
 
 if __name__ == "__main__":
@@ -142,3 +146,26 @@ class TestLetteredBibs(unittest.TestCase):
 
     def test_different_teams_same_runner_number_both_kept(self) -> None:
         self.assertEqual(set(fs._drop_truncated_reads({"A04": 0.9, "E04": 0.8})), {"A04", "E04"})
+
+
+class TestLabelBelowBib(unittest.TestCase):
+    """The word printed under a relay bib names its division."""
+
+    def test_nearest_line_under_the_number_is_its_label(self) -> None:
+        number = (100.0, 100.0, 160.0, 130.0)
+        lines = [
+            ("A04", 0.99, number),
+            ("MASTER", 0.9, (95.0, 136.0, 170.0, 150.0)),
+            ("BMAI 8HR", 0.9, (80.0, 60.0, 200.0, 80.0)),      # above: sponsor text
+            ("OPEN", 0.9, (400.0, 136.0, 460.0, 150.0)),      # beside: someone else's bib
+        ]
+        self.assertEqual(fs._label_below(number, lines), "MASTER")
+
+    def test_no_line_below_gives_no_label(self) -> None:
+        number = (100.0, 100.0, 160.0, 130.0)
+        self.assertIsNone(fs._label_below(number, [("A04", 0.99, number)]))
+
+    def test_label_is_normalised(self) -> None:
+        number = (0.0, 0.0, 60.0, 30.0)
+        lines = [("A04", 0.99, number), ("open-mix", 0.9, (0.0, 35.0, 80.0, 50.0))]
+        self.assertEqual(fs._label_below(number, lines), "OPEN-MIX")

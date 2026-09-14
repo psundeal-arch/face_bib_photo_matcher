@@ -84,6 +84,7 @@ def collect_faces(
     det_min: float,
     min_face_px: int = DEFAULT_MIN_FACE_PX,
     bib_pattern: Optional[str] = None,
+    division_rules: Optional[List[Tuple[str, str]]] = None,
 ) -> List[Dict[str, Any]]:
     """Flatten report images into face records that pass the quality filter.
 
@@ -134,6 +135,15 @@ def collect_faces(
                     item for item in near_bibs
                     if isinstance(item, dict) and bib_re.fullmatch(str(item.get("number", "")))
                 ]
+            if division_rules:
+                mapped = []
+                for item in near_bibs:
+                    if not isinstance(item, dict):
+                        continue
+                    label = str(item.get("label") or "").upper()
+                    division = next((name for keyword, name in division_rules if keyword in label), None)
+                    mapped.append({**item, "division": division} if division else item)
+                near_bibs = mapped
             faces.append(
                 {
                     "embedding": np.asarray(emb, dtype=np.float32),
@@ -153,6 +163,25 @@ def collect_faces(
                 }
             )
     return faces
+
+
+def _vote_division(member_faces: List[Dict[str, Any]], number: Optional[str]) -> Optional[str]:
+    """The division most often printed under this person's own bib number."""
+    if not number:
+        return None
+    counts = Counter(
+        item["division"]
+        for face in member_faces
+        for item in face.get("near_bibs", [])
+        if isinstance(item, dict) and str(item.get("number")) == number and item.get("division")
+    )
+    return counts.most_common(1)[0][0] if counts else None
+
+
+def _divisions_differ(a: Optional[str], b: Optional[str]) -> bool:
+    """Two claimants of one number are different runners when both divisions are
+    known and not the same — the relay reuses team letters across divisions."""
+    return bool(a and b and a != b)
 
 
 def _vote_bib(
@@ -274,12 +303,14 @@ def merge_clusters_by_bib(
 
     centroids: Dict[int, np.ndarray] = {}
     voted: Dict[int, Tuple[str, int]] = {}
+    division_of: Dict[int, Optional[str]] = {}
     for cid, idx in members.items():
         centroid = norm[idx].mean(axis=0)
         centroids[cid] = centroid / (np.linalg.norm(centroid) + 1e-12)
         best, _ = _vote_bib([faces[i] for i in idx], ignore=ignored)
         if best and int(best["support"]) >= min_support:
             voted[cid] = (str(best["number"]), int(best["support"]))
+            division_of[cid] = _vote_division([faces[i] for i in idx], str(best["number"]))
 
     by_number: Dict[str, List[int]] = {}
     for cid, (number, _support) in voted.items():
@@ -304,6 +335,8 @@ def merge_clusters_by_bib(
                 if ra == rb:
                     continue
                 if float(centroids[a] @ centroids[b]) < min_similarity:
+                    continue
+                if _divisions_differ(division_of.get(a), division_of.get(b)):
                     continue
                 parent[rb] = ra
                 merges += 1
@@ -418,11 +451,13 @@ def give_bibs_to_owners(
         for number, claimants in claims.items():
             if len(claimants) < 2:
                 continue
-            top = max(support for support, _ in claimants)
+            top, top_k = max(claimants)
             if top < OWNER_BIB_SUPPORT:
                 continue
             for support, k in claimants:
                 if support == top or support > STRAY_BIB_SUPPORT:
+                    continue
+                if _divisions_differ(persons[k].get("division"), persons[top_k].get("division")):
                     continue
                 person = persons[k]
                 person["_lost"].add(number)
@@ -430,6 +465,9 @@ def give_bibs_to_owners(
                     [faces[i] for i in person["_members"]], ignore=ignored | person["_lost"]
                 )
                 person["bib"], person["bib_candidates"] = best, candidates
+                person["division"] = _vote_division(
+                    [faces[i] for i in person["_members"]], best["number"] if best else None
+                )
                 moved += 1
         changed += moved
         if not moved:
@@ -460,6 +498,7 @@ def build_persons(
         best_bib, bib_candidates = _vote_bib(
             [faces[i] for i in members], ignore=ignored_bibs
         )
+        division = _vote_division([faces[i] for i in members], best_bib["number"] if best_bib else None)
 
         photos_by_url: Dict[str, Dict[str, Any]] = {}
         for i in members:
@@ -497,6 +536,8 @@ def build_persons(
                 # Voted: the number read under THIS person's own face across photos.
                 "bib": best_bib,
                 "bib_candidates": bib_candidates,
+                # From the text under the bib, mapped by the race's divisions.json.
+                "division": division,
                 "photos": photos,
                 # Transient: index of the representative face, used by the optional
                 # face-crop pass. Removed before serialization.
@@ -697,9 +738,10 @@ def build_person_index(
     bib_merge: bool = True,
     min_face_px: int = DEFAULT_MIN_FACE_PX,
     bib_pattern: Optional[str] = None,
+    division_rules: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, Any]:
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    faces = collect_faces(report, det_min=det_min, min_face_px=min_face_px, bib_pattern=bib_pattern)
+    faces = collect_faces(report, det_min=det_min, min_face_px=min_face_px, bib_pattern=bib_pattern, division_rules=division_rules)
 
     bib_merges = 0
     if faces:
@@ -738,6 +780,7 @@ def build_person_index(
             "bib_merge": bool(bib_merge),
             "min_face_px": min_face_px,
             "bib_pattern": bib_pattern,
+            "division_rules": division_rules,
         },
         "person_count": len(persons),
         "faces_considered": len(faces),
@@ -759,6 +802,7 @@ def build_merged_index(
     bib_merge: bool = True,
     min_face_px: int = DEFAULT_MIN_FACE_PX,
     bib_pattern: Optional[str] = None,
+    division_rules: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, Any]:
     """Cluster every report together so one person spans albums.
 
@@ -771,7 +815,7 @@ def build_merged_index(
     sources: List[Dict[str, Any]] = []
     for report_path in report_files:
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        found = collect_faces(report, det_min=det_min, min_face_px=min_face_px, bib_pattern=bib_pattern)
+        found = collect_faces(report, det_min=det_min, min_face_px=min_face_px, bib_pattern=bib_pattern, division_rules=division_rules)
         faces.extend(found)
         album = report.get("album", {}) if isinstance(report.get("album"), dict) else {}
         sources.append(
@@ -822,6 +866,7 @@ def build_merged_index(
             "bib_merge": bool(bib_merge),
             "min_face_px": min_face_px,
             "bib_pattern": bib_pattern,
+            "division_rules": division_rules,
             "merged": True,
         },
         "person_count": len(persons),
@@ -835,6 +880,22 @@ def build_merged_index(
 
 
 BIB_PATTERN_FILE = "bib_pattern.txt"
+DIVISIONS_FILE = "divisions.json"
+
+
+def race_divisions(report_files: List[Path]) -> Optional[List[Tuple[str, str]]]:
+    """A race's division keywords, kept beside its reports like bib_pattern.txt.
+
+    The file is an ordered list of [keyword, division] pairs matched against the
+    text printed under the bib — order matters, e.g. "MIX" before "OPEN" so
+    "OPEN-MIX" is not taken for Open.
+    """
+    for directory in dict.fromkeys(p.parent for p in report_files):
+        candidate = directory / DIVISIONS_FILE
+        if candidate.is_file():
+            rules = json.loads(candidate.read_text(encoding="utf-8"))
+            return [(str(keyword).upper(), str(name)) for keyword, name in rules]
+    return None
 
 
 def race_bib_pattern(report_files: List[Path]) -> Optional[str]:
@@ -888,6 +949,9 @@ def run(
         bib_pattern = race_bib_pattern(report_files)
     if bib_pattern:
         print(f"  bib format: {bib_pattern}", flush=True)
+    division_rules = race_divisions(report_files)
+    if division_rules:
+        print(f"  divisions: {sorted({name for _, name in division_rules})}", flush=True)
 
     if merge_out is not None:
         index = build_merged_index(
@@ -900,6 +964,7 @@ def run(
             bib_merge=bib_merge,
             min_face_px=min_face_px,
             bib_pattern=bib_pattern,
+            division_rules=division_rules,
         )
         merge_out.parent.mkdir(parents=True, exist_ok=True)
         tmp = merge_out.with_suffix(".tmp")
@@ -924,6 +989,7 @@ def run(
                 bib_merge=bib_merge,
                 min_face_px=min_face_px,
                 bib_pattern=bib_pattern,
+                division_rules=division_rules,
             )
         except Exception as exc:
             print(f"ERROR: failed to process {report_path.name}: {exc}")
