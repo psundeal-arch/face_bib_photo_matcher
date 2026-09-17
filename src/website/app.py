@@ -18,7 +18,7 @@ import zipfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
 import cv2
@@ -636,8 +636,61 @@ def decode_uploaded_image(file_storage: Any) -> np.ndarray:
     return image
 
 
-def sanitize_zip_entry_name(image_name: Any, index: int, used_names: set[str]) -> str:
+IMAGE_SUFFIXES = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif",
+}
+
+
+def image_suffix_from_bytes(content: bytes) -> str:
+    """Sniff an image type from its magic bytes.
+
+    Album scans store file_name as the tail of the source URL, and a Google
+    Photos URL ends in an opaque id with no extension, so the ZIP entry name
+    has to get its suffix from the file itself.
+    """
+    if content[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if content[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if content[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return ".webp"
+    if content[:2] == b"BM":
+        return ".bmp"
+    if content[:4] in (b"II*\x00", b"MM\x00*"):
+        return ".tif"
+    if content[4:8] == b"ftyp" and content[8:12] in (b"heic", b"heix", b"hevc", b"heim", b"mif1"):
+        return ".heic"
+    return ""
+
+
+def has_image_suffix(name: str) -> bool:
+    return Path(name).suffix.lower() in IMAGE_SUFFIXES
+
+
+def filename_from_content_disposition(header: Any) -> str:
+    """Pull filename="..." out of a Content-Disposition header."""
+    if not isinstance(header, str) or not header:
+        return ""
+    match = re.search(r'filename\*?=(?:UTF-8\'\'|")?([^";]+)', header, re.IGNORECASE)
+    if not match:
+        return ""
+    return unquote(match.group(1).strip().strip('"'))
+
+
+def sanitize_zip_entry_name(
+    image_name: Any,
+    index: int,
+    used_names: set[str],
+    content: bytes = b"",
+    header_name: str = "",
+) -> str:
     raw_name = str(image_name).strip() if isinstance(image_name, str) else ""
+    # Album scans store file_name as the tail of the source URL, which for a
+    # Google Photos link is an opaque id; the server's own filename is better.
+    if not has_image_suffix(raw_name) and has_image_suffix(header_name.strip()):
+        raw_name = header_name.strip()
     file_name = Path(raw_name).name if raw_name else ""
     if not file_name:
         file_name = f"photo_{index:03d}.jpg"
@@ -650,6 +703,11 @@ def sanitize_zip_entry_name(image_name: Any, index: int, used_names: set[str]) -
 
     stem = Path(file_name).stem or f"photo_{index:03d}"
     suffix = Path(file_name).suffix
+    if suffix.lower() not in IMAGE_SUFFIXES:
+        # No usable extension (e.g. a Google Photos id) - keep the whole name
+        # as the stem and take the extension from the downloaded bytes.
+        stem = file_name
+        suffix = image_suffix_from_bytes(content) or ".jpg"
     candidate = f"{stem}{suffix}"
     dedupe_idx = 2
     while candidate in used_names:
@@ -659,10 +717,15 @@ def sanitize_zip_entry_name(image_name: Any, index: int, used_names: set[str]) -
     return candidate
 
 
-def download_url_bytes(url: str, timeout_seconds: int = 20) -> bytes:
+def download_url_with_name(url: str, timeout_seconds: int = 20) -> tuple[bytes, str]:
     req = Request(url, headers={"User-Agent": "face-bib-photo-matcher/1.0"})
     with urlopen(req, timeout=timeout_seconds) as resp:  # nosec B310
-        return bytes(resp.read())
+        header_name = filename_from_content_disposition(resp.headers.get("Content-Disposition"))
+        return bytes(resp.read()), header_name
+
+
+def download_url_bytes(url: str, timeout_seconds: int = 20) -> bytes:
+    return download_url_with_name(url, timeout_seconds)[0]
 
 
 def parse_match_images_json(raw_items: str) -> tuple[Optional[List[Dict[str, Any]]], Optional[str], int]:
@@ -723,7 +786,7 @@ def build_zip_from_match_items(
             continue
 
         try:
-            content = download_url_bytes(download_url.strip())
+            content, header_name = download_url_with_name(download_url.strip())
         except Exception as exc:
             failed_items.append(
                 {
@@ -736,7 +799,7 @@ def build_zip_from_match_items(
                 progress_callback(idx, downloaded_count, len(failed_items))
             continue
 
-        entry_name = sanitize_zip_entry_name(item.get("image_name"), idx, used_names)
+        entry_name = sanitize_zip_entry_name(item.get("image_name"), idx, used_names, content, header_name)
         zf.writestr(entry_name, content)
         downloaded_count += 1
         if progress_callback is not None:
