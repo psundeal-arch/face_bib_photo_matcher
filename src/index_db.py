@@ -39,7 +39,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app_config import get_section, load_yaml_config  # noqa: E402
-from photo_urls import photo_provider, resolve_image_name  # noqa: E402
+from photo_urls import drive_file_id, photo_provider, resolve_image_name  # noqa: E402
 from vector_store import VectorStore  # noqa: E402
 
 DEFAULT_DB_NAME = "index.db"
@@ -70,12 +70,30 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+    _add_missing_columns(conn)
     conn.execute(
         "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
         (SCHEMA_VERSION,),
     )
     conn.commit()
     return conn
+
+
+# Columns added after a database was first created. CREATE TABLE IF NOT EXISTS
+# leaves an existing table alone, so a new column has to be added by hand; each
+# entry must be nullable and constraint-free, which is what ALTER TABLE allows.
+LATER_COLUMNS = (
+    ("photo", "external_id", "TEXT"),
+    ("photo", "unavailable_at", "TEXT"),
+    ("album", "unavailable_at", "TEXT"),
+)
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, column, decl in LATER_COLUMNS:
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if existing and column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
 def default_paths(db_arg: Optional[str], vectors_arg: Optional[str]) -> Tuple[Path, Path]:
@@ -312,25 +330,37 @@ def write_images(
         source_url = source_url.strip()
         stats["photos"] += 1
 
+        status = image.get("status")
+        # A file that was deleted or unshared: the gallery hides it instead of
+        # serving a broken image, which is what a pulled album used to look like.
+        gone = now_iso() if status == "unavailable" else None
+
         photo_id = known_photos.get(source_url)
         if photo_id is None:
             cur = conn.execute(
-                """INSERT INTO photo (album_id, source_url, file_name, width, height,
-                                      media_index, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO photo (album_id, source_url, external_id, file_name,
+                                      width, height, media_index, status, unavailable_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     album_id,
                     source_url,
+                    image.get("external_id") or drive_file_id(source_url) or None,
                     resolve_image_name(image),
                     image.get("width"),
                     image.get("height"),
                     image.get("media_index"),
-                    image.get("status"),
+                    status,
+                    gone,
                 ),
             )
             photo_id = int(cur.lastrowid)
             known_photos[source_url] = photo_id
             stats["photos_new"] += 1
+        elif gone:
+            conn.execute(
+                "UPDATE photo SET status = ?, unavailable_at = ? WHERE photo_id = ?",
+                (status, gone, photo_id),
+            )
 
         for item in _bib_items(image.get("bib_numbers")):
             conn.execute(

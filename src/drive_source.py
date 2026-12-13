@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Google Drive as a photo source: find the files, then fetch their bytes.
+
+Drive is a better discovery path than a Google Photos shared album -- a real
+API with paging, instead of driving a browser -- but it cannot be used as an
+image host:
+
+- `uc?export=view` stopped serving images in January 2024.
+- `thumbnailLink` is a signed URL that expires in about an hour, and Google
+  asks that it not be cached.
+- `thumbnail?sz=` caps out near 1600px and gets rate limited.
+- Files over 100 MB answer with a virus-scan interstitial, not the image.
+
+So every byte goes through us: the scanner downloads originals through this
+module, and the website serves previews from its own cache (see /photo-preview).
+There is also no server-side resizing, so the scanner downsamples locally --
+`image_io.DEFAULT_MAX_LONG_EDGE` -- which matters because a full-size original
+run through whole-frame OCR is what once reached 13 GB and an OOM kill.
+
+Credentials never live in the repo. config.yaml points at a file under
+~/.config/face_bib/; see README, "Google Drive source".
+
+Usage:
+  python src/drive_source.py list <folder-url-or-id> <out.urls.json> [--album-title T] [--recursive]
+  python src/drive_source.py check
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+DRIVE_API = "https://www.googleapis.com/drive/v3"
+SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
+
+# Drive hands HEIC and some camera files to clients as octet-stream, so the
+# mime type alone would drop photos. The extension is the backstop.
+IMAGE_MIME_PREFIX = "image/"
+IMAGE_SUFFIXES = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif",
+}
+
+LIST_FIELDS = (
+    "nextPageToken,"
+    "files(id,name,mimeType,size,md5Checksum,modifiedTime,"
+    "imageMediaMetadata(width,height,time))"
+)
+FILE_FIELDS = "id,name,mimeType,size,md5Checksum,modifiedTime,imageMediaMetadata(width,height,time)"
+
+FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+class DriveError(RuntimeError):
+    """Drive said no, in a way that is not about one missing file."""
+
+
+class DriveUnavailable(DriveError):
+    """This file is gone, or no longer shared with us (404 / 403).
+
+    Scanning records it against the photo rather than failing the album: a
+    shared album being pulled is exactly how the 8hr Relay gallery broke.
+    """
+
+
+# --------------------------------------------------------------------------
+# ids and urls
+
+
+def folder_id_from(value: str) -> str:
+    """The folder id out of whatever form it was pasted in."""
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("empty folder reference")
+    if "://" not in value:
+        return value
+    match = re.search(r"/folders/([A-Za-z0-9_-]+)", value)
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&]id=([A-Za-z0-9_-]+)", value)
+    if match:
+        return match.group(1)
+    raise ValueError(f"no folder id in {value!r}")
+
+
+def file_url(file_id: str) -> str:
+    """The canonical form stored as a photo's source_url."""
+    return f"https://drive.google.com/file/d/{file_id}/view"
+
+
+# --------------------------------------------------------------------------
+# credentials
+
+
+def load_credentials(config: Optional[Dict[str, Any]] = None) -> Any:
+    """Credentials for an unattended process.
+
+    A service account key, optionally impersonating a user in the Workspace
+    domain (domain-wide delegation), which sees everything that user sees and
+    needs no folder shared with the service account's own address. Failing
+    that, a saved user refresh token.
+    """
+    config = config or drive_config()
+
+    # What is configured is checked before anything is imported, so a missing
+    # path or an empty config says so plainly instead of blaming a dependency.
+    sa_file = str(config.get("service_account_file") or "").strip()
+    token_file = str(config.get("oauth_token_file") or "").strip()
+    if not sa_file and not token_file:
+        raise DriveError(
+            "no Drive credentials configured: set drive.service_account_file or "
+            "drive.oauth_token_file in config.yaml"
+        )
+    path = Path(sa_file or token_file).expanduser()
+    if not path.is_file():
+        kind = "service account key" if sa_file else "oauth token file"
+        raise DriveError(f"{kind} not found: {path}")
+
+    try:
+        if sa_file:
+            from google.oauth2 import service_account  # type: ignore
+        else:
+            from google.oauth2.credentials import Credentials  # type: ignore
+    except Exception as exc:  # pragma: no cover - depends on the environment
+        raise DriveError(
+            "google-auth is not installed (pip install -r requirements-server.txt)"
+        ) from exc
+
+    if sa_file:
+        creds = service_account.Credentials.from_service_account_file(
+            str(path), scopes=SCOPES
+        )
+        subject = str(config.get("subject") or "").strip()
+        if subject:
+            # Domain-wide delegation: act as this Workspace user, so folders
+            # need not be shared with the service account's own address.
+            creds = creds.with_subject(subject)
+        return creds
+
+    return Credentials.from_authorized_user_file(str(path), SCOPES)
+
+
+def drive_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
+    """The `drive:` section of config.yaml."""
+    import yaml
+
+    path = config_path or Path(__file__).resolve().parents[1] / "config.yaml"
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    section = loaded.get("drive")
+    return section if isinstance(section, dict) else {}
+
+
+# --------------------------------------------------------------------------
+# requests
+
+
+class DriveClient:
+    """Thin REST client. Holds the token and retries the retryable."""
+
+    def __init__(self, credentials: Any = None, session: Any = None, max_retries: int = 5) -> None:
+        self._credentials = credentials
+        self._session = session
+        self.max_retries = max_retries
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> Any:
+        if self._session is None:
+            import requests
+
+            self._session = requests.Session()
+
+        delay = 1.0
+        last_error = ""
+        for attempt in range(self.max_retries):
+            headers = dict(kwargs.pop("headers", {}) or {})
+            headers.update(self._auth_header())
+            response = self._session.request(method, url, headers=headers, **kwargs)
+            status = int(getattr(response, "status_code", 0))
+            if status in (403, 404) and _is_file_scope(url):
+                raise DriveUnavailable(f"{status} for {url}")
+            if status == 429 or 500 <= status < 600:
+                last_error = f"{status}"
+                time.sleep(delay)
+                delay = min(delay * 2, 30.0)
+                continue
+            if status >= 400:
+                raise DriveError(f"Drive {status}: {_short_body(response)}")
+            return response
+        raise DriveError(f"Drive kept failing ({last_error}) after {self.max_retries} tries: {url}")
+
+    def _auth_header(self) -> Dict[str, str]:
+        creds = self._credentials
+        if creds is None:
+            return {}
+        token = getattr(creds, "token", None)
+        if not getattr(creds, "valid", True) or token is None:
+            try:
+                from google.auth.transport.requests import Request  # type: ignore
+
+                creds.refresh(Request())
+            except Exception as exc:  # pragma: no cover - network path
+                raise DriveError(f"could not get a Drive token: {exc}") from exc
+            token = getattr(creds, "token", None)
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
+    def list_children(self, folder_id: str, page_token: Optional[str] = None) -> Dict[str, Any]:
+        params = {
+            "q": f"'{folder_id}' in parents and trashed = false",
+            "fields": LIST_FIELDS,
+            "pageSize": 1000,
+            "orderBy": "name_natural",
+            # Without these two a folder on a shared drive lists as empty.
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        return self._request("GET", f"{DRIVE_API}/files", params=params).json()
+
+    def get_file(self, file_id: str) -> Dict[str, Any]:
+        return self._request(
+            "GET",
+            f"{DRIVE_API}/files/{file_id}",
+            params={"fields": FILE_FIELDS, "supportsAllDrives": "true"},
+        ).json()
+
+    def download(self, file_id: str) -> bytes:
+        response = self._request(
+            "GET",
+            f"{DRIVE_API}/files/{file_id}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+        )
+        return response.content
+
+
+def _is_file_scope(url: str) -> bool:
+    return "/files/" in url and not url.endswith("/files")
+
+
+def _short_body(response: Any) -> str:
+    text = getattr(response, "text", "") or ""
+    return text[:200].replace("\n", " ")
+
+
+# --------------------------------------------------------------------------
+# listing
+
+
+def is_image(entry: Dict[str, Any]) -> bool:
+    mime = str(entry.get("mimeType") or "")
+    if mime == FOLDER_MIME:
+        return False
+    if mime.startswith(IMAGE_MIME_PREFIX):
+        return True
+    return Path(str(entry.get("name") or "")).suffix.lower() in IMAGE_SUFFIXES
+
+
+def list_images(
+    client: DriveClient, folder_id: str, recursive: bool = False
+) -> Iterator[Dict[str, Any]]:
+    """Every image in a folder, and optionally in the folders under it."""
+    pending: List[str] = [folder_id]
+    seen: set = set()
+    while pending:
+        current = pending.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        page_token: Optional[str] = None
+        while True:
+            payload = client.list_children(current, page_token)
+            for entry in payload.get("files") or []:
+                if str(entry.get("mimeType") or "") == FOLDER_MIME:
+                    if recursive:
+                        pending.append(str(entry.get("id")))
+                    continue
+                if is_image(entry):
+                    yield entry
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+
+
+def url_list_payload(
+    entries: Iterable[Dict[str, Any]], folder_id: str, album_title: str
+) -> Dict[str, Any]:
+    """The same shape runsignup_discover writes, so scanning is unchanged.
+
+    `files` carries the name and id alongside, so the scan can store a real
+    file name instead of naming photos after an opaque id.
+    """
+    items = list(entries)
+    return {
+        "album_title": album_title,
+        "album_url": f"https://drive.google.com/drive/folders/{folder_id}",
+        "provider": "google_drive",
+        "urls": [file_url(str(e.get("id"))) for e in items],
+        "files": [
+            {
+                "id": e.get("id"),
+                "name": e.get("name"),
+                "mime_type": e.get("mimeType"),
+                "size": e.get("size"),
+                "modified_time": e.get("modifiedTime"),
+            }
+            for e in items
+        ],
+    }
+
+
+# --------------------------------------------------------------------------
+# fetching, for the scanner and the website
+
+
+def fetch_image_bytes(source_url: str, client: Optional[DriveClient] = None) -> bytes:
+    """The original bytes behind a Drive photo URL."""
+    from photo_urls import drive_file_id
+
+    file_id = drive_file_id(source_url)
+    if not file_id:
+        raise DriveError(f"not a Drive url: {source_url}")
+    return (client or default_client()).download(file_id)
+
+
+_DEFAULT_CLIENT: Optional[DriveClient] = None
+
+
+def default_client() -> DriveClient:
+    """One client per process, built on first use."""
+    global _DEFAULT_CLIENT
+    if _DEFAULT_CLIENT is None:
+        _DEFAULT_CLIENT = DriveClient(load_credentials())
+    return _DEFAULT_CLIENT
+
+
+def set_default_client(client: Optional[DriveClient]) -> None:
+    global _DEFAULT_CLIENT
+    _DEFAULT_CLIENT = client
+
+
+# --------------------------------------------------------------------------
+# cli
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    folder_id = folder_id_from(args.folder)
+    client = DriveClient(load_credentials())
+    entries = list(list_images(client, folder_id, recursive=args.recursive))
+    if not entries:
+        print(f"no images in folder {folder_id}")
+        return 1
+    title = args.album_title or f"Drive folder {folder_id}"
+    payload = url_list_payload(entries, folder_id, title)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    total = sum(int(e.get("size") or 0) for e in entries)
+    print(f"{len(entries)} images ({total / 1e9:.2f} GB) -> {out}")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """Say whether the credentials work, before a scan finds out the hard way."""
+    config = drive_config()
+    print(f"config: {config or '(no drive section in config.yaml)'}")
+    creds = load_credentials(config)
+    client = DriveClient(creds)
+    who = client._request("GET", f"{DRIVE_API}/about", params={"fields": "user(emailAddress)"})
+    email = (who.json().get("user") or {}).get("emailAddress", "?")
+    print(f"authenticated as {email}")
+    if args.folder:
+        folder_id = folder_id_from(args.folder)
+        first = next(iter(list_images(client, folder_id)), None)
+        print(f"folder {folder_id}: {'first image ' + str(first.get('name')) if first else 'no images visible'}")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Google Drive photo source.")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="write a URL list for a Drive folder")
+    p_list.add_argument("folder", help="folder URL or id")
+    p_list.add_argument("out", help="output <name>.urls.json")
+    p_list.add_argument("--album-title", default="")
+    p_list.add_argument("--recursive", action="store_true", help="include subfolders")
+    p_list.set_defaults(func=cmd_list)
+
+    p_check = sub.add_parser("check", help="verify credentials (and optionally a folder)")
+    p_check.add_argument("--folder", default="")
+    p_check.set_defaults(func=cmd_check)
+
+    args = ap.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except DriveError as exc:
+        print(f"drive error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

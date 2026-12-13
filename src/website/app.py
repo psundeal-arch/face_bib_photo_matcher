@@ -18,7 +18,7 @@ import zipfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
 import cv2
@@ -27,7 +27,13 @@ from flask import Flask, jsonify, render_template, request, send_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app_config import get_section, load_yaml_config
-from photo_urls import photo_download_url, photo_preview_url, resolve_image_name
+from image_io import DEFAULT_MAX_LONG_EDGE, decode_image_bgr
+from photo_urls import (
+    drive_file_id,
+    photo_download_url,
+    photo_preview_url,
+    resolve_image_name,
+)
 
 try:
     from insightface.app import FaceAnalysis
@@ -604,9 +610,13 @@ def build_match_images(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def decode_uploaded_image(file_storage: Any) -> np.ndarray:
-    data = file_storage.read()
-    arr = np.frombuffer(data, dtype=np.uint8)
-    image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    """Decode an uploaded selfie, upright and within size limits.
+
+    This used to be cv2.imdecode, which -- unlike cv2.imread -- ignores the
+    EXIF orientation tag, so a phone selfie held upright arrived at the
+    detector on its side. It also could not read HEIC at all.
+    """
+    image = decode_image_bgr(file_storage.read(), max_long_edge=DEFAULT_MAX_LONG_EDGE)
     if image is None:
         raise RuntimeError("Failed to decode uploaded image")
     return image
@@ -952,13 +962,37 @@ def _render_face_crop(image: "np.ndarray", left: float, top: float, side: float)
     return bytes(buf) if ok else None
 
 
+def _fetch_source_bytes(url: str) -> bytes:
+    """The bytes behind a stored photo URL, whoever serves it.
+
+    Drive photos are stored as our own /photo?id=... link, because Drive
+    serves no usable image URL; those bytes come back through the API with
+    credentials.
+    """
+    file_id = _drive_id_from_any(url)
+    if file_id:
+        import drive_source
+
+        return drive_source.default_client().download(file_id)
+    return download_url_bytes(url, timeout_seconds=30)
+
+
+def _drive_id_from_any(url: str) -> str:
+    """The Drive file id, from either a Drive URL or our own /photo link."""
+    if not isinstance(url, str):
+        return ""
+    if url.startswith("/photo?"):
+        return parse_qs(urlparse(url).query).get("id", [""])[0]
+    return drive_file_id(url)
+
+
 def _source_image_bytes(url: str) -> bytes:
     with _source_bytes_cache_guard:
         hit = _source_bytes_cache.get(url)
         if hit is not None:
             _source_bytes_cache.move_to_end(url)
             return hit
-    data = download_url_bytes(url, timeout_seconds=30)
+    data = _fetch_source_bytes(url)
     with _source_bytes_cache_guard:
         _source_bytes_cache[url] = data
         _source_bytes_cache.move_to_end(url)
@@ -978,10 +1012,15 @@ def _face_crop_lock(key: str) -> threading.Lock:
 
 def build_face_crop(face_box: Dict[str, Any]) -> Optional[bytes]:
     src = face_box.get("src")
-    if not isinstance(src, str) or not src.startswith("https://"):
+    if not isinstance(src, str):
+        return None
+    if not (src.startswith("https://") or _drive_id_from_any(src)):
         return None
     raw = _source_image_bytes(src)
-    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    # Decoded the same way the scan decoded it: the stored box is in the pixel
+    # space of an upright image, so ignoring the orientation tag here would
+    # crop the wrong part of a portrait photo.
+    image = decode_image_bgr(raw)
     if image is None:
         return None
     left, top, side = _face_crop_square(face_box, image.shape[1])

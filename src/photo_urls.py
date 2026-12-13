@@ -3,16 +3,27 @@
 Google Photos serves resized/cropped variants via `=w...`/`=d` URL suffixes.
 RunSignup serves S3 objects at fixed size prefixes (thumbs_v3 / large_v3), so
 those suffixes must not be appended. Any other host is used verbatim.
+
+Google Drive is the exception: it serves no usable image URL at all (see
+`drive_source`), so its photos point at our own `/photo` route, which fetches
+the bytes with credentials and caches them. That makes these two functions
+return a site-relative path for Drive and an absolute URL for everything else
+-- which is fine where they are used, in `src` and `href` attributes.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import urlparse
 
 GOOGLE_HOST = "lh3.googleusercontent.com"
 RSU_HOST = "rsu-photos"
+DRIVE_HOSTS = ("drive.google.com", "docs.google.com")
+
+# /file/d/<id>/view, /d/<id>, or ?id=<id>
+_DRIVE_ID_RE = re.compile(r"/(?:file/)?d/([A-Za-z0-9_-]{6,})|[?&]id=([A-Za-z0-9_-]{6,})")
 
 
 def is_google_photo(url: str) -> bool:
@@ -23,8 +34,27 @@ def is_runsignup_photo(url: str) -> bool:
     return RSU_HOST in url
 
 
+def is_google_drive(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    host = urlparse(url).netloc.lower()
+    return any(host == h or host.endswith("." + h) for h in DRIVE_HOSTS)
+
+
+def drive_file_id(url: str) -> str:
+    """The file id in a Drive URL, or "" if there is none."""
+    if not is_google_drive(url):
+        return ""
+    match = _DRIVE_ID_RE.search(url)
+    if not match:
+        return ""
+    return match.group(1) or match.group(2) or ""
+
+
 def photo_preview_url(source_url: str) -> str:
     """A smaller image suitable for grid thumbnails."""
+    if is_google_drive(source_url):
+        return f"/photo?id={drive_file_id(source_url)}&size=preview"
     if is_runsignup_photo(source_url):
         return source_url.replace("/large_v3/", "/thumbs_v3/")
     if is_google_photo(source_url):
@@ -34,6 +64,8 @@ def photo_preview_url(source_url: str) -> str:
 
 def photo_download_url(source_url: str) -> str:
     """The best full-resolution image for download."""
+    if is_google_drive(source_url):
+        return f"/photo?id={drive_file_id(source_url)}&size=full"
     if is_runsignup_photo(source_url):
         return source_url  # large_v3 is the highest public size
     if is_google_photo(source_url):
@@ -54,11 +86,18 @@ def photo_scan_url(source_url: str) -> str:
         return source_url
     if is_google_photo(source_url):
         return f"{source_url}=s2400"
+    # Drive has no server-side resizing: the scanner fetches the original
+    # through the API and downsamples before anything looks at it.
     return source_url
 
 
 def supports_face_crop(source_url: str) -> bool:
-    """Only Google's CDN supports the fcrop64 region-crop parameter."""
+    """Whether the host itself can crop a region for us.
+
+    Only Google Photos, via fcrop64. Everything else is cropped by our own
+    /face-crop route from bytes we fetch -- Drive included, which is why Drive
+    needs no special case here.
+    """
     return is_google_photo(source_url)
 
 
@@ -68,6 +107,8 @@ def photo_provider(source_url: str) -> str:
         return "google_photos"
     if is_runsignup_photo(source_url):
         return "runsignup"
+    if is_google_drive(source_url):
+        return "google_drive"
     return "unknown"
 
 

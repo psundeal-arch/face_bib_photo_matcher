@@ -80,10 +80,9 @@ class TestFaceScanner(unittest.TestCase):
                 return [FakeDetected([10, 20, 40, 60], [0.1, 0.2, 0.3])]
 
         fake_img = np.zeros((80, 120, 3), dtype=np.uint8)
-        fake_cv2 = types.SimpleNamespace(imread=lambda _: fake_img)
         # Face spans x 10..40, so a bib centred at x 25 sits under the face (dx 0).
         read = {"A04": {"confidence": 0.9, "label": "MASTER", "cx": 25.0}}
-        with patch.object(fs, "cv2", fake_cv2), \
+        with patch.object(fs, "load_image_bgr", return_value=fake_img), \
                 patch.object(fs, "_ocr_bib_candidates", return_value={}), \
                 patch.object(fs, "_ocr_bib_reads", return_value=read):
             result = fs.process_image(Path("/tmp/fake.jpg"), FakeFaceApp(), enable_bib_ocr=True)

@@ -10,6 +10,9 @@ requests
 
 # Web app
 pillow
+# HEIC: phone photos out of Google Drive are routinely HEIC, and without this
+# they do not decode at all.
+pillow-heif
 flask
 uvicorn
 asgiref
@@ -18,3 +21,7 @@ pyyaml
 # InsightFace transitive deps
 ml_dtypes
 typing_extensions
+
+# Google Drive source (service account or saved user token; the REST calls go
+# through requests, so the full API client is not needed)
+google-auth

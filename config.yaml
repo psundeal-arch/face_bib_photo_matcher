@@ -51,3 +51,18 @@ website:
   insightface_det_size: 640
   max_results: 999
   default_embedding_threshold: 1.0
+
+# Google Drive photo source. Credentials stay outside the repo; see README,
+# "Google Drive source", for which of the two to use and how to create it.
+drive:
+  # A service account key. Preferred: it needs no interactive consent, which a
+  # server has no way to give.
+  service_account_file: ""
+  # With domain-wide delegation, the Workspace user to act as -- the service
+  # account then sees what that user sees, so folders need no extra sharing.
+  # Leave empty to act as the service account itself, which only sees folders
+  # shared with its own address.
+  subject: ""
+  # Fallback when there is no service account: a saved user refresh token
+  # (authorized_user JSON). Works for a personal Google account.
+  oauth_token_file: ""

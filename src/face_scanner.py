@@ -21,6 +21,8 @@ except Exception:  # pragma: no cover - runtime dependency guard
 
 import numpy as np
 
+from image_io import decode_image_bgr, heif_available, load_image_bgr  # noqa: F401
+
 try:
     from rapidocr_onnxruntime import RapidOCR
 except Exception:  # pragma: no cover - runtime dependency guard
@@ -268,29 +270,8 @@ def _drop_truncated_reads(reads: Dict[str, float]) -> Dict[str, float]:
 
 
 def _load_image_bgr(image_path: Path) -> Optional[np.ndarray]:
-    # Fast path for most formats supported by OpenCV.
-    bgr = cv2.imread(str(image_path))
-    if bgr is not None:
-        return bgr
-
-    # Fallback path for HEIC/HEIF files.
-    if image_path.suffix.lower() not in HEIC_SUFFIXES:
-        return None
-    if Image is None or pillow_heif is None:
-        return None
-
-    try:
-        pillow_heif.register_heif_opener()
-        with Image.open(str(image_path)) as pil_img:
-            rgb = np.array(pil_img.convert("RGB"), dtype=np.uint8)
-        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    except Exception:
-        return None
-
-
-def load_image_bgr(image_path: Path) -> Optional[np.ndarray]:
-    """Public wrapper for image decoding (including HEIC fallback)."""
-    return _load_image_bgr(image_path)
+    """Kept for callers that predate image_io; decoding happens there now."""
+    return load_image_bgr(image_path)
 
 
 def _extract_rapidocr_lines(raw_result: Any) -> List[Any]:
@@ -505,38 +486,54 @@ def create_insightface_app(
     return app
 
 
+def _error_result(name: str, error: str) -> Dict[str, object]:
+    return {
+        "file": name,
+        "status": "error",
+        "error": error,
+        "face_count": 0,
+        "faces": [],
+        "bib_numbers": [],
+    }
+
+
 def process_image(
     image_path: Path,
     face_app: object,
     enable_bib_ocr: bool,
+    max_long_edge: Optional[int] = None,
 ) -> Dict[str, object]:
+    """Scan one image file."""
     if cv2 is None:
-        return {
-            "file": str(image_path),
-            "status": "error",
-            "error": "OpenCV unavailable",
-            "face_count": 0,
-            "faces": [],
-            "bib_numbers": [],
-        }
+        return _error_result(str(image_path), "OpenCV unavailable")
 
-    bgr = _load_image_bgr(image_path)
+    bgr = load_image_bgr(image_path, max_long_edge)
     if bgr is None:
         err = "Failed to read image"
-        if image_path.suffix.lower() in HEIC_SUFFIXES:
-            err = (
-                "Failed to read HEIC/HEIF image "
-                "(install pillow and pillow-heif, or convert to JPG/PNG first)"
-            )
-        return {
-            "file": str(image_path),
-            "status": "error",
-            "error": err,
-            "face_count": 0,
-            "faces": [],
-            "bib_numbers": [],
-        }
+        if image_path.suffix.lower() in HEIC_SUFFIXES and not heif_available():
+            err = "Failed to read HEIC/HEIF image (install pillow-heif)"
+        return _error_result(str(image_path), err)
 
+    return process_image_bgr(bgr, face_app, enable_bib_ocr, name=str(image_path))
+
+
+def process_image_bgr(
+    bgr: "np.ndarray",
+    face_app: object,
+    enable_bib_ocr: bool,
+    name: str = "",
+) -> Dict[str, object]:
+    """Scan an image already in memory.
+
+    Photos fetched from an API arrive as bytes, and writing them to a file
+    only to read them back costs a round trip through the disk.
+    """
+    if cv2 is None:
+        return _error_result(name, "OpenCV unavailable")
+    if bgr is None:
+        return _error_result(name, "Failed to read image")
+
+    image_path = name
     detected_faces = face_app.get(bgr)
     faces: List[Dict[str, object]] = []
     bib_scores: Dict[str, float] = {}
@@ -616,7 +613,7 @@ def process_image(
     ]
 
     return {
-        "file": str(image_path),
+        "file": image_path,
         "status": "ok",
         "face_count": len(faces),
         "faces": faces,

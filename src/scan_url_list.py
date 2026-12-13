@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -29,11 +28,17 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import index_db  # noqa: E402
-from photo_urls import photo_provider, photo_scan_url  # noqa: E402
+from image_io import DEFAULT_MAX_LONG_EDGE, decode_image_bgr  # noqa: E402
+from photo_urls import (  # noqa: E402
+    drive_file_id,
+    is_google_drive,
+    photo_provider,
+    photo_scan_url,
+)
 from vector_store import VectorStore  # noqa: E402
 from face_scanner import (  # noqa: E402
     create_insightface_app,
-    process_image,
+    process_image_bgr,
     set_intra_op_threads,
 )
 
@@ -50,27 +55,66 @@ def _face_app(provider: str):
     return app
 
 
-def _scan_one(i: int, url: str, enable_bib_ocr: bool, provider: str) -> dict:
+def _fetch_image_bytes(url: str) -> bytes:
+    """The bytes to scan, however this host serves them.
+
+    A bare Google Photos URL serves a small preview, too low-resolution for
+    faces and bibs; photo_scan_url picks a size that is sharp enough without
+    the memory cost of the original. Drive serves no usable image URL at all,
+    so its bytes come through the API with credentials. The report keeps the
+    bare URL either way, from which every other size is derived.
+    """
+    if is_google_drive(url):
+        import drive_source
+
+        return drive_source.fetch_image_bytes(url)
+    return urlopen(Request(photo_scan_url(url), headers=UA), timeout=120).read()
+
+
+def _scan_one(
+    i: int, url: str, enable_bib_ocr: bool, provider: str, file_name: str = ""
+) -> dict:
     try:
-        # A bare Google Photos URL serves a small preview, too low-resolution for
-        # faces and bibs; photo_scan_url picks a size that is sharp enough without
-        # the memory cost of the original. The report keeps the bare URL, from
-        # which every other size is derived.
-        data = urlopen(Request(photo_scan_url(url), headers=UA), timeout=120).read()
-        tf = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-        tf.write(data)
-        tf.close()
-        try:
-            res = process_image(Path(tf.name), _face_app(provider), enable_bib_ocr=enable_bib_ocr)
-        finally:
-            Path(tf.name).unlink(missing_ok=True)
+        data = _fetch_image_bytes(url)
+        # Drive hands back the original, which can be 24 megapixels; everything
+        # else is already at scanning size, so this only bites where it must.
+        bgr = decode_image_bgr(data, max_long_edge=DEFAULT_MAX_LONG_EDGE)
+        res = process_image_bgr(bgr, _face_app(provider), enable_bib_ocr, name=url)
     except Exception as exc:  # noqa: BLE001
-        res = {"file": url, "status": "error", "error": str(exc),
+        # A file that was deleted or unshared is this photo's problem, not the
+        # album's: record it and carry on, so one pulled file cannot end a scan.
+        status = "unavailable" if _is_gone(exc) else "error"
+        res = {"file": url, "status": status, "error": str(exc),
                "face_count": 0, "faces": [], "bib_numbers": []}
     res["media_index"] = i
     res["source_url"] = url
-    res["file_name"] = url.rsplit("/", 1)[-1]
+    res["file_name"] = file_name or url.rsplit("/", 1)[-1]
     return res
+
+
+def _is_gone(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name == "DriveUnavailable":
+        return True
+    code = getattr(exc, "code", None)
+    return code in (403, 404, 410)
+
+
+def file_names_by_url(src: Dict[str, Any]) -> Dict[str, str]:
+    """Real file names, where the URL list carries them.
+
+    A Drive listing knows each file's name; without it a photo would be named
+    after an opaque id, which is how ZIP downloads came out extensionless.
+    """
+    out: Dict[str, str] = {}
+    for item in src.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        file_id = str(item.get("id") or "").strip()
+        if name and file_id:
+            out[file_id] = name
+    return out
 
 
 def album_key(out_path: Path) -> str:
@@ -136,6 +180,7 @@ def scan(
         print(f"bib OCR: {'on' if enable_bib_ocr else 'off'} (from event {label!r})", flush=True)
     index_db.set_scan_state(conn, album_id, "scanning")
 
+    names = file_names_by_url(src)
     processed = index_db.scanned_source_urls(conn, album_id, include_errors=not retry_errors)
     todo = [(i, u) for i, u in enumerate(urls, start=1) if u not in processed]
     if processed:
@@ -162,7 +207,12 @@ def scan(
 
     try:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            futs = {ex.submit(_scan_one, i, u, enable_bib_ocr, provider): i for i, u in todo}
+            futs = {
+                ex.submit(
+                    _scan_one, i, u, enable_bib_ocr, provider, names.get(drive_file_id(u), "")
+                ): i
+                for i, u in todo
+            }
             for fut in as_completed(futs):
                 res = fut.result()
                 batch.append(res)

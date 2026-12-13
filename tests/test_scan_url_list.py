@@ -66,7 +66,7 @@ class ScanTestCase(unittest.TestCase):
             encoding="utf-8",
         )
 
-        def fake_scan_one(index, url, enable_bib_ocr, provider):
+        def fake_scan_one(index, url, enable_bib_ocr, provider, file_name=""):
             self.scanned.append(url)
             return fake_result(index, url)
 
@@ -132,7 +132,7 @@ class TestScanWritesToTheDatabase(ScanTestCase):
         """What used to mean re-serializing the whole report; now it is a commit."""
         boom = []
 
-        def exploding(index, url, enable_bib_ocr, provider):
+        def exploding(index, url, enable_bib_ocr, provider, file_name=""):
             if len(boom) >= 3:
                 raise RuntimeError("killed")
             boom.append(url)
@@ -162,7 +162,7 @@ class TestScanWritesToTheDatabase(ScanTestCase):
         self.assertEqual(sul.album_key(Path("reports_x/a.json")), "reports_x/a.json")
 
     def test_failed_downloads_are_recorded_and_not_retried(self) -> None:
-        def half_failing(index, url, enable_bib_ocr, provider):
+        def half_failing(index, url, enable_bib_ocr, provider, file_name=""):
             self.scanned.append(url)
             return fake_result(index, url, status="error" if index % 2 else "ok")
 
@@ -175,7 +175,7 @@ class TestScanWritesToTheDatabase(ScanTestCase):
         self.assertEqual(self.scanned, [])
 
     def test_retry_errors_rescans_the_failures_only(self) -> None:
-        def half_failing(index, url, enable_bib_ocr, provider):
+        def half_failing(index, url, enable_bib_ocr, provider, file_name=""):
             self.scanned.append(url)
             return fake_result(index, url, status="error" if index % 2 else "ok")
 
@@ -184,7 +184,7 @@ class TestScanWritesToTheDatabase(ScanTestCase):
         failed = [u for i, u in enumerate(self.urls, start=1) if i % 2]
         self.scanned.clear()
 
-        sul._scan_one = lambda i, u, b, p: (self.scanned.append(u), fake_result(i, u))[1]
+        sul._scan_one = lambda i, u, b, p, n="": (self.scanned.append(u), fake_result(i, u))[1]
         self.run_scan(retry_errors=True)
 
         self.assertEqual(sorted(self.scanned), sorted(failed))
@@ -192,7 +192,7 @@ class TestScanWritesToTheDatabase(ScanTestCase):
     def test_bib_ocr_follows_the_event_when_not_told(self) -> None:
         seen = []
 
-        def record_flag(index, url, enable_bib_ocr, provider):
+        def record_flag(index, url, enable_bib_ocr, provider, file_name=""):
             seen.append(enable_bib_ocr)
             return fake_result(index, url)
 

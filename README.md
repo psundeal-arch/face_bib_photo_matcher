@@ -211,6 +211,85 @@ Each JSON contains:
 - `images`: per-image face and bib OCR results
   - each face now includes `embedding` (InsightFace vector) so cross-photo person matching can run from report JSON alone
 
+## Google Drive Source
+
+Scripts: `src/drive_source.py`, decoding in `src/image_io.py`
+
+Drive is a better discovery path than a Google Photos shared album — a real API
+with paging, rather than driving a browser — but it cannot be used as an image
+host, so every byte goes through this server.
+
+```bash
+# list a folder into the URL list the scanner already reads
+python src/drive_source.py list "https://drive.google.com/drive/folders/<id>" \
+  reports_2027_su_5k/su5k-2027.urls.json --album-title "2027 SU 5k" [--recursive]
+
+# then scan it like any other album
+EVENT_LABEL="2027 SU 5k" ./scan_album.sh reports_2027_su_5k/su5k-2027.urls.json
+
+python src/drive_source.py check --folder "<folder url or id>"   # credentials first
+```
+
+The URL list carries each file's real name alongside its id, so photos keep
+their names instead of being called after an opaque id.
+
+### Credentials
+
+They live outside the repo, in `~/.config/face_bib/`, mode 600, and
+`config.yaml`'s `drive:` section points at them. Two ways, in order of
+preference:
+
+1. **Service account key** (`drive.service_account_file`). No interactive
+   consent, which is the point — the server has no way to give any. Create the
+   key in Google Cloud, then either share the photo folder with the service
+   account's own address (works for a personal Google account), or, in a
+   Workspace domain, have an admin grant that service account's client ID the
+   `drive.readonly` scope and set `drive.subject` to a user in the domain.
+   With that **domain-wide delegation** the service account sees everything
+   that user sees and no folder needs sharing at all. This box has no GCP
+   metadata service, so the key file is what signs the token.
+2. **A saved user token** (`drive.oauth_token_file`, an `authorized_user`
+   JSON). The fallback when there is no service account to use.
+
+Only `drive.readonly` is requested.
+
+### Why the server serves the images
+
+| What Drive offers | Why it is unusable |
+| --- | --- |
+| `uc?export=view` | Stopped serving images in January 2024 |
+| `thumbnailLink` | Signed URL, expires in about an hour, not to be cached |
+| `thumbnail?sz=` | Caps near 1600px and gets rate limited |
+| Files over 100 MB | Answer with a virus-scan interstitial |
+
+So `photo_preview_url` and `photo_download_url` return this site's own
+`/photo?id=<file_id>` for Drive photos, and the server fetches and caches the
+bytes. That route only answers for file ids it can find in the index database —
+it is not a URL proxy.
+
+### Downsampling and orientation
+
+Drive has no server-side resizing: `files.get?alt=media` returns the original,
+which from a DSLR is 24 megapixels. Every image now enters through
+`image_io.decode_image_bgr`, which applies the EXIF orientation tag, reads HEIC
+(common for phone photos in Drive), refuses absurd pixel counts, and caps the
+long side at 2400 before anything looks at the array. Running whole-frame OCR
+over full-size originals is what once took a scan to 13 GB and an OOM kill.
+
+That decoder replaced three different paths that disagreed: `cv2.imread`
+applies the orientation tag, `cv2.imdecode` does not — and the website decoded
+uploads with `imdecode`, so an upright phone selfie reached the detector on its
+side. On the fixture image both decoders produce the same 23 faces with the
+same hashes, so existing scans are unaffected.
+
+### When a file disappears
+
+A deleted or unshared file answers 404 or 403. That is recorded against the
+photo (`status = 'unavailable'`, `photo.unavailable_at`) and the scan carries
+on — one pulled file cannot end an album. This is the same failure that took
+out the 8hr Relay gallery when its shared album was withdrawn, which until now
+could only be handled by editing `config.yaml` by hand.
+
 ## Index Database
 
 Scripts: `src/index_db.py`, `src/vector_store.py`, schema in `src/schema.sql`
