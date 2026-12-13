@@ -13,3 +13,11 @@ google_photos_api_manager.py
 
 reports/*
 downloads/*
+
+index.db
+index.db-wal
+index.db-shm
+embeddings.f32
+embeddings.f32.meta.json
+migrate_to_db.sh
+migrate.log

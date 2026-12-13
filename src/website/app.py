@@ -27,7 +27,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app_config import get_section, load_yaml_config
-from photo_urls import photo_download_url, photo_preview_url
+from photo_urls import photo_download_url, photo_preview_url, resolve_image_name
 
 try:
     from insightface.app import FaceAnalysis
@@ -337,30 +337,6 @@ def has_bib(image_entry: Dict[str, Any], bib_number: str) -> bool:
         if isinstance(item, dict) and str(item.get("number")) == bib_number:
             return True
     return False
-
-
-def resolve_image_name(image: Dict[str, Any]) -> str:
-    file_name = image.get("file_name")
-    if isinstance(file_name, str) and file_name.strip():
-        return file_name.strip()
-
-    file_path = image.get("file")
-    if isinstance(file_path, str) and file_path.strip():
-        name = Path(file_path.strip()).name
-        if name:
-            return name
-
-    source_url = image.get("source_url")
-    if isinstance(source_url, str) and source_url.strip():
-        parsed = urlparse(source_url.strip())
-        tail = Path(parsed.path).name
-        if tail:
-            return tail
-
-    media_index = image.get("media_index")
-    if isinstance(media_index, int):
-        return f"media_{media_index:05d}"
-    return "unknown"
 
 
 def load_report_files(reports_dir: Path) -> List[Path]:

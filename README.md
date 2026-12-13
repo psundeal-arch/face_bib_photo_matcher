@@ -211,6 +211,54 @@ Each JSON contains:
 - `images`: per-image face and bib OCR results
   - each face now includes `embedding` (InsightFace vector) so cross-photo person matching can run from report JSON alone
 
+## Index Database
+
+Scripts: `src/index_db.py`, `src/vector_store.py`, schema in `src/schema.sql`
+
+The scan reports are the archive; the queryable copy lives in SQLite (`index.db`)
+with the embeddings beside it in a flat float32 file (`embeddings.f32`). The
+reports had become both at once: 44,727 photos / 184,553 faces is 2.3 GB of JSON
+that the website parsed and held in memory, growing by about that much a season.
+
+```bash
+# import scan reports (idempotent: re-run after a re-scan, only new rows land)
+python src/index_db.py ingest reports_2026_8hr_relay --event-label "2026 8hr Relay"
+
+# one event shot at several locations: same label, one directory at a time
+python src/index_db.py ingest reports_redmond_startline --event-label "Redmond Harvest Half 2026"
+
+python src/index_db.py events                      # what the database holds
+python src/index_db.py verify reports_*/           # counts against the JSON
+python src/index_db.py export <dir>/<album>.json out.json   # back to report format
+```
+
+On the server run the import the way scans run — a 341 MB report parses to a
+couple of GB of Python objects, and the box serves other people's applications:
+`sudo -n systemd-run --scope -p MemoryMax=7G --uid=paulsun nice -n 15 ...`
+
+### What lives where
+
+| | |
+| --- | --- |
+| `index.db` | photos, faces, bib readings, events, people, organizations (80 MB for 171,696 faces) |
+| `embeddings.f32` | raw float32, one L2-normalized 512-d row per face, append-only (336 MB) |
+| `embeddings.f32.meta.json` | row count, dimension, and which model produced them |
+
+Embeddings stay out of the database because they are 99% of the data and every
+query does the same thing to all of them. `numpy` over a memmap searches 171,696
+faces in 10.5 ms, and a single event — whose rows are one contiguous block, see
+`album.emb_row_start` — in 0.1 ms. No ANN index is needed at this scale; float16
+and int8 both measured *slower* (no BLAS path, or a conversion back).
+
+**Row numbers are permanent.** `face.emb_row` points into that file, so rows are
+only ever appended, never moved. The scanner writes vectors and fsyncs *before*
+committing the rows that reference them, so an interrupted run can leave an
+orphan tail — `verify` reports it, `VectorStore.truncate()` removes it.
+
+Faces are stored unfiltered, with their `det_score`: callers filter in their
+WHERE clause. A face that was never written can never be found again, so the
+index is wide and the queries are strict.
+
 ## People Gallery (Person Index)
 
 Script: `src/build_person_index.py`
