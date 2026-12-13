@@ -258,34 +258,32 @@ def _bbox_ints(raw: Any) -> Tuple[Optional[int], Optional[int], Optional[int], O
         return (None, None, None, None)
 
 
-def ingest_report(
+def _face_embedding(face: Dict[str, Any]) -> Optional[List[float]]:
+    """The embedding, under either name.
+
+    A scan in flight carries it as `_embedding` (full precision, not yet
+    rounded for JSON); a stored report carries it as `embedding`.
+    """
+    for key in ("embedding", "_embedding"):
+        value = face.get(key)
+        if isinstance(value, (list, tuple)) and len(value):
+            return list(value)
+        if isinstance(value, np.ndarray) and value.size:
+            return value.tolist()
+    return None
+
+
+def write_images(
     conn: sqlite3.Connection,
     store: VectorStore,
-    event_id: int,
-    report_path: Path,
-    payload: Dict[str, Any],
+    album_id: int,
+    images: Iterable[Dict[str, Any]],
 ) -> Dict[str, int]:
-    """Write one report's photos, faces and bib readings. Returns counts."""
-    images = payload.get("images")
-    if not isinstance(images, list):
-        raise ValueError(f"{report_path}: no images array")
+    """Write photos, faces and bib readings for one album. Idempotent.
 
-    album = payload.get("album") if isinstance(payload.get("album"), dict) else {}
-    key = report_key(report_path)
-    first_url = next(
-        (im.get("source_url") for im in images if isinstance(im, dict) and im.get("source_url")),
-        "",
-    )
-    album_id = upsert_album(
-        conn,
-        event_id,
-        key,
-        title=album.get("album_title"),
-        source_url=album.get("album_url"),
-        provider=photo_provider(str(first_url or "")),
-        scanned_at=payload.get("generated_at"),
-    )
-
+    Shared by the one-off JSON import and by the scanner, which calls it once
+    per batch so neither results nor embeddings pile up in memory.
+    """
     known_photos: Dict[str, int] = {
         str(r["source_url"]): int(r["photo_id"])
         for r in conn.execute(
@@ -345,8 +343,8 @@ def ingest_report(
             if not isinstance(face, dict):
                 continue
             face_hash = face.get("face_hash")
-            embedding = face.get("embedding")
-            if not isinstance(face_hash, str) or not isinstance(embedding, list) or not embedding:
+            embedding = _face_embedding(face)
+            if not isinstance(face_hash, str) or embedding is None:
                 continue
             stats["faces"] += 1
             if (photo_id, face_hash) in known_faces:
@@ -368,8 +366,8 @@ def ingest_report(
     if pending:
         # The vectors go to disk first: the rows below point at them, and a row
         # pointing at a vector that is not there is the one state we cannot
-        # recover from. An orphan tail, the other way round, is harmless and
-        # `verify` reports it.
+        # recover from. An orphan tail, the other way round, is harmless --
+        # `verify` reports it and `recover_orphan_vectors` cuts it off.
         start, _end = store.append(np.vstack(embeddings))
         for offset, face in enumerate(pending):
             left, top, right, bottom = face["bbox"]
@@ -405,6 +403,36 @@ def ingest_report(
                 )
                 stats["bibs"] += 1
 
+    return stats
+
+
+def ingest_report(
+    conn: sqlite3.Connection,
+    store: VectorStore,
+    event_id: int,
+    report_path: Path,
+    payload: Dict[str, Any],
+) -> Dict[str, int]:
+    """Write one report's photos, faces and bib readings. Returns counts."""
+    images = payload.get("images")
+    if not isinstance(images, list):
+        raise ValueError(f"{report_path}: no images array")
+
+    album = payload.get("album") if isinstance(payload.get("album"), dict) else {}
+    first_url = next(
+        (im.get("source_url") for im in images if isinstance(im, dict) and im.get("source_url")),
+        "",
+    )
+    album_id = upsert_album(
+        conn,
+        event_id,
+        report_key(report_path),
+        title=album.get("album_title"),
+        source_url=album.get("album_url"),
+        provider=photo_provider(str(first_url or "")),
+        scanned_at=payload.get("generated_at"),
+    )
+    stats = write_images(conn, store, album_id, images)
     refresh_album_rows(conn, album_id)
     return stats
 
@@ -433,6 +461,84 @@ def refresh_album_rows(conn: sqlite3.Connection, album_id: int) -> None:
         "UPDATE album SET emb_row_start = ?, emb_row_end = ? WHERE album_id = ?",
         (int(lo), int(hi) + 1, album_id),
     )
+
+
+def ensure_scan_album(
+    conn: sqlite3.Connection,
+    event_label: str,
+    key: str,
+    album_title: Optional[str] = None,
+    album_url: Optional[str] = None,
+    provider: str = "unknown",
+    reports_dir: Optional[Path] = None,
+) -> Tuple[int, int]:
+    """The event and album a scan is about to write into, creating both."""
+    event_id = upsert_event(
+        conn,
+        event_label,
+        bib_pattern=read_bib_pattern(reports_dir) if reports_dir else None,
+        divisions=read_divisions(reports_dir) if reports_dir else None,
+    )
+    album_id = upsert_album(
+        conn, event_id, key, album_title, album_url, provider, scanned_at=None
+    )
+    conn.commit()
+    return event_id, album_id
+
+
+def event_bib_ocr_enabled(conn: sqlite3.Connection, event_id: int) -> bool:
+    row = conn.execute(
+        "SELECT bib_ocr_enabled FROM event WHERE event_id = ?", (event_id,)
+    ).fetchone()
+    return bool(row["bib_ocr_enabled"]) if row else True
+
+
+def set_scan_state(conn: sqlite3.Connection, album_id: int, state: str) -> None:
+    """Mark where a scan got to, so the gallery can skip half-written albums."""
+    conn.execute(
+        "UPDATE album SET scan_state = ?, scanned_at = ? WHERE album_id = ?",
+        (state, now_iso(), album_id),
+    )
+    conn.commit()
+
+
+def scanned_source_urls(
+    conn: sqlite3.Connection, album_id: int, include_errors: bool = True
+) -> set:
+    """What this album already holds — the resume list.
+
+    One query, where resuming used to mean parsing the entire report back in.
+    """
+    sql = "SELECT source_url FROM photo WHERE album_id = ?"
+    if not include_errors:
+        sql += " AND (status IS NULL OR status = 'ok')"
+    return {str(r["source_url"]) for r in conn.execute(sql, (album_id,))}
+
+
+def album_counts(conn: sqlite3.Connection, album_id: int) -> str:
+    row = conn.execute(
+        """SELECT (SELECT COUNT(*) FROM photo WHERE album_id = ?) AS photos,
+                  (SELECT COUNT(*) FROM face f JOIN photo p ON p.photo_id = f.photo_id
+                    WHERE p.album_id = ?) AS faces""",
+        (album_id, album_id),
+    ).fetchone()
+    return f"{row['photos']} photos / {row['faces']} faces"
+
+
+def recover_orphan_vectors(conn: sqlite3.Connection, store: VectorStore) -> int:
+    """Cut vectors a killed scan wrote but never referenced.
+
+    Vectors are fsynced before the rows that point at them are committed, so
+    the file can run ahead of the database. The database is the authority.
+    """
+    rows = store.rows
+    if rows == 0:
+        return 0
+    max_row = conn.execute("SELECT MAX(emb_row) FROM face").fetchone()[0]
+    committed = 0 if max_row is None else int(max_row) + 1
+    if committed >= rows:
+        return 0
+    return store.truncate(committed)
 
 
 def ingest_dir(
@@ -617,7 +723,36 @@ def verify(
 
 
 def export_report(conn: sqlite3.Connection, store: VectorStore, album_ref: str) -> Dict[str, Any]:
-    """Rebuild a scan report from the database, embeddings included."""
+    """Rebuild a scan report in memory. For a large album prefer the streaming
+    `export_report_to_file`; this exists for tests and small exports."""
+    row = conn.execute(
+        "SELECT * FROM album WHERE report_file = ? OR album_id = ?",
+        (album_ref, album_ref if album_ref.isdigit() else -1),
+    ).fetchone()
+    if row is None:
+        raise SystemExit(f"no album {album_ref!r}")
+    images = list(iter_album_images(conn, store, int(row["album_id"])))
+    return {
+        "generated_at": now_iso(),
+        "exported_from": "index.db",
+        "album": {"album_title": row["title"], "album_url": row["source_url"]},
+        "summary": {
+            "total_images_seen": len(images),
+            "images_ok": sum(1 for im in images if im["status"] == "ok"),
+            "total_faces_detected": sum(len(im["faces"]) for im in images),
+        },
+        "images": images,
+    }
+
+
+def export_report_to_file(
+    conn: sqlite3.Connection, store: VectorStore, album_ref: str, out_path: Path
+) -> int:
+    """Write a report as JSON one image at a time.
+
+    Building the whole document first is what the old checkpoint did, and a
+    14,383-photo album is 341 MB of it; streaming keeps memory flat.
+    """
     row = conn.execute(
         "SELECT * FROM album WHERE report_file = ? OR album_id = ?",
         (album_ref, album_ref if album_ref.isdigit() else -1),
@@ -626,15 +761,50 @@ def export_report(conn: sqlite3.Connection, store: VectorStore, album_ref: str) 
         raise SystemExit(f"no album {album_ref!r}")
     album_id = int(row["album_id"])
 
-    images = []
+    counts = conn.execute(
+        """SELECT COUNT(*) AS photos,
+                  SUM(CASE WHEN status IS NULL OR status = 'ok' THEN 1 ELSE 0 END) AS ok,
+                  (SELECT COUNT(*) FROM face f JOIN photo p2 ON p2.photo_id = f.photo_id
+                    WHERE p2.album_id = ?) AS faces
+             FROM photo WHERE album_id = ?""",
+        (album_id, album_id),
+    ).fetchone()
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        head = {
+            "generated_at": now_iso(),
+            "exported_from": "index.db",
+            "album": {"album_title": row["title"], "album_url": row["source_url"]},
+            "summary": {
+                "total_images_seen": int(counts["photos"] or 0),
+                "images_ok": int(counts["ok"] or 0),
+                "images_error": int((counts["photos"] or 0) - (counts["ok"] or 0)),
+                "total_faces_detected": int(counts["faces"] or 0),
+            },
+        }
+        fh.write(json.dumps(head)[:-1])  # open the object, keep writing into it
+        fh.write(', "images": [')
+        written = 0
+        for image in iter_album_images(conn, store, album_id):
+            fh.write(("" if written == 0 else ", ") + json.dumps(image))
+            written += 1
+        fh.write("]}")
+    tmp.replace(out_path)
+    return written
+
+
+def iter_album_images(conn: sqlite3.Connection, store: VectorStore, album_id: int):
+    """Report-shaped image dicts, one at a time."""
     for photo in conn.execute(
         "SELECT * FROM photo WHERE album_id = ? ORDER BY media_index, photo_id", (album_id,)
-    ):
+    ).fetchall():
         photo_id = int(photo["photo_id"])
         faces = []
         for face in conn.execute(
             "SELECT * FROM face WHERE photo_id = ? ORDER BY face_id", (photo_id,)
-        ):
+        ).fetchall():
             near = [
                 {
                     "number": b["number"],
@@ -651,9 +821,7 @@ def export_report(conn: sqlite3.Connection, store: VectorStore, album_ref: str) 
                 "face_id": face["face_ref"] or f"face_{int(face['face_id']):04d}",
                 "face_hash": face["face_hash"],
                 "det_score": face["det_score"],
-                "embedding": [
-                    round(float(v), 6) for v in store.read(int(face["emb_row"]))
-                ],
+                "embedding": [round(float(v), 6) for v in store.read(int(face["emb_row"]))],
             }
             if face["bbox_l"] is not None:
                 entry["bbox"] = [face["bbox_l"], face["bbox_t"], face["bbox_r"], face["bbox_b"]]
@@ -677,19 +845,7 @@ def export_report(conn: sqlite3.Connection, store: VectorStore, album_ref: str) 
         for key in ("width", "height", "media_index"):
             if photo[key] is not None:
                 image[key] = photo[key]
-        images.append(image)
-
-    return {
-        "generated_at": now_iso(),
-        "exported_from": "index.db",
-        "album": {"album_title": row["title"], "album_url": row["source_url"]},
-        "summary": {
-            "total_images_seen": len(images),
-            "images_ok": sum(1 for im in images if im["status"] == "ok"),
-            "total_faces_detected": sum(len(im["faces"]) for im in images),
-        },
-        "images": images,
-    }
+        yield image
 
 
 # --------------------------------------------------------------------------
@@ -793,9 +949,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.command == "export":
-        payload = export_report(conn, store, args.album)
-        Path(args.out).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        print(f"{args.out}: {len(payload['images'])} images")
+        written = export_report_to_file(conn, store, args.album, Path(args.out))
+        print(f"{args.out}: {written} images")
         return 0
 
     if args.command == "events":

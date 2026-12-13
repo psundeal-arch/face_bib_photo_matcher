@@ -3,8 +3,14 @@
 
 For photo sources that are not Google Photos shared albums (e.g. RunSignup S3
 galleries), URL discovery happens elsewhere (see runsignup_discover.py); this
-tool takes the resulting URL list and produces a report in the same schema as
-shared_album_downloader, so build_person_index and the website can consume it.
+tool takes the resulting URL list and scans it.
+
+Results go straight into the index database, a batch at a time, and the report
+JSON is written once at the end for the tools that still read it. The reports
+used to be the live record: every checkpoint re-serialized everything scanned
+so far, so a 14,383-photo album rewrote an ever-growing file about 29 times and
+kept every embedding in memory for the whole run (that album's 27,832 faces are
+roughly 300 MB as Python lists, part of what once hit the OOM killer).
 
 Input JSON: {"album_title": str, "album_url": str, "urls": [str, ...]}
 Usage: python src/scan_url_list.py <urls.json> <out_report.json> [--workers N] [--no-bib-ocr] [--provider auto|cpu|coreml]
@@ -12,21 +18,20 @@ Usage: python src/scan_url_list.py <urls.json> <out_report.json> [--workers N] [
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from photo_urls import photo_scan_url  # noqa: E402
+import index_db  # noqa: E402
+from photo_urls import photo_provider, photo_scan_url  # noqa: E402
+from vector_store import VectorStore  # noqa: E402
 from face_scanner import (  # noqa: E402
-    assign_face_ids_in_place,
-    build_face_index,
     create_insightface_app,
     process_image,
 )
@@ -67,73 +72,30 @@ def _scan_one(i: int, url: str, enable_bib_ocr: bool, provider: str) -> dict:
     return res
 
 
-def _load_existing_progress(out_path: Path) -> Tuple[Dict[int, Dict[str, Any]], set]:
-    """Read a checkpoint written by a previous run (see shared_album_downloader).
+def album_key(out_path: Path) -> str:
+    """How this album is named in the database: `<dir>/<report>.json`.
 
-    Face ids are assigned in one pass at the end, so a checkpoint carries the
-    embedding under its final name; put it back where the scan expects it.
+    Scans write to `<report>.json.part` and rename on success, so the suffix is
+    stripped -- the album must keep one identity across a resumed scan.
     """
-    results: Dict[int, Dict[str, Any]] = {}
-    processed: set = set()
-    try:
-        payload = json.loads(out_path.read_text(encoding="utf-8"))
-    except Exception:
-        return results, processed
-
-    for item in payload.get("images", []):
-        if not isinstance(item, dict):
-            continue
-        index = item.get("media_index")
-        url = item.get("source_url")
-        if not isinstance(index, int) or not isinstance(url, str):
-            continue
-        for face in item.get("faces", []):
-            if isinstance(face, dict) and "embedding" in face and "_embedding" not in face:
-                face["_embedding"] = face.pop("embedding")
-                face.pop("face_id", None)
-        results[index] = item
-        processed.add(url)
-    return results, processed
-
-
-def _write_checkpoint(out_path: Path, src: Dict[str, Any], results: Dict[int, Dict[str, Any]]) -> None:
-    """Persist progress so a killed scan resumes instead of starting over.
-
-    Written without face ids: those are assigned globally once the scan ends,
-    and assign_face_ids_in_place cannot be run twice over the same faces.
-    """
-    images = []
-    for index in sorted(results):
-        item = dict(results[index])
-        faces = []
-        for face in item.get("faces", []):
-            face = dict(face)
-            emb = face.pop("_embedding", None)
-            if emb is not None:
-                face["embedding"] = [round(float(v), 6) for v in emb]
-            faces.append(face)
-        item["faces"] = faces
-        images.append(item)
-
-    payload = {
-        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "album": {"album_title": src.get("album_title"), "album_url": src.get("album_url")},
-        "checkpoint": True,
-        "images": images,
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
-    tmp.replace(out_path)  # atomic: a crash mid-write cannot corrupt the checkpoint
+    name = out_path.name
+    if name.endswith(".part"):
+        name = name[: -len(".part")]
+    return f"{out_path.parent.name}/{name}"
 
 
 def scan(
     urls_json: Path,
     out_path: Path,
-    enable_bib_ocr: bool,
+    enable_bib_ocr: Optional[bool],
     provider: str,
     workers: int,
     checkpoint_batch: int = 500,
+    db: Optional[str] = None,
+    vectors: Optional[str] = None,
+    event_label: Optional[str] = None,
+    retry_errors: bool = False,
+    write_report: bool = True,
 ) -> int:
     src = json.loads(urls_json.read_text(encoding="utf-8"))
     urls = src.get("urls", [])
@@ -141,70 +103,114 @@ def scan(
         print("No urls in input.")
         return 2
 
-    results, processed = _load_existing_progress(out_path)
+    db_path, vectors_path = index_db.default_paths(db, vectors)
+    conn = index_db.open_db(db_path)
+    store = VectorStore(vectors_path)
+
+    # A previous run may have been killed between writing vectors and
+    # committing the rows that point at them.
+    dropped = index_db.recover_orphan_vectors(conn, store)
+    if dropped:
+        print(f"recovered: dropped {dropped} vector rows no face referenced", flush=True)
+
+    key = album_key(out_path)
+    label = event_label or src.get("album_title") or out_path.stem
+    event_id, album_id = index_db.ensure_scan_album(
+        conn,
+        label,
+        key,
+        album_title=src.get("album_title"),
+        album_url=src.get("album_url"),
+        provider=photo_provider(str(urls[0])),
+        reports_dir=out_path.parent,
+    )
+    if enable_bib_ocr is None:
+        # Bib OCR follows the event: a picnic album has no numbers to read, and
+        # reading anyway invents them out of shirt artwork.
+        enable_bib_ocr = index_db.event_bib_ocr_enabled(conn, event_id)
+        print(f"bib OCR: {'on' if enable_bib_ocr else 'off'} (from event {label!r})", flush=True)
+    index_db.set_scan_state(conn, album_id, "scanning")
+
+    processed = index_db.scanned_source_urls(conn, album_id, include_errors=not retry_errors)
     todo = [(i, u) for i, u in enumerate(urls, start=1) if u not in processed]
     if processed:
         print(f"Resume: {len(processed)} already scanned, {len(todo)} to go", flush=True)
 
     done = len(processed)
-    since_flush = 0
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = {ex.submit(_scan_one, i, u, enable_bib_ocr, provider): i for i, u in todo}
-        for fut in as_completed(futs):
-            res = fut.result()
-            results[res["media_index"]] = res
-            done += 1
-            since_flush += 1
-            if since_flush >= checkpoint_batch:
-                with _print_lock:
-                    _write_checkpoint(out_path, src, results)
-                    print(f"  checkpoint: {len(results)} photos saved", flush=True)
-                since_flush = 0
-            if done % 25 == 0 or done == len(urls):
-                with _print_lock:
-                    ok = sum(1 for r in results.values() if r.get("status") == "ok")
-                    faces = sum(int(r.get("face_count", 0)) for r in results.values())
-                    print(f"[{done}/{len(urls)}] ok={ok} faces={faces}", flush=True)
+    batch: list = []
+    totals = {"photos_new": 0, "faces_new": 0}
 
-    images = [results[i] for i in sorted(results)]
-    assign_face_ids_in_place(images, face_threshold=1.0)
-    face_index = build_face_index(images)
-    report = {
-        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "album": {"album_title": src.get("album_title"), "album_url": src.get("album_url")},
-        "summary": {
-            "total_images_seen": len(images),
-            "images_ok": sum(1 for m in images if m.get("status") == "ok"),
-            "images_error": sum(1 for m in images if m.get("status") != "ok"),
-            "total_faces_detected": sum(int(m.get("face_count", 0)) for m in images if m.get("status") == "ok"),
-            "unique_face_ids": len(face_index),
-        },
-        "face_index": face_index,
-        "images": images,
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    s = report["summary"]
-    print(f"\nDONE images_ok={s['images_ok']}/{s['total_images_seen']} "
-          f"faces={s['total_faces_detected']} unique_face_ids={s['unique_face_ids']} "
-          f"errors={s['images_error']}", flush=True)
-    print(f"report -> {out_path}", flush=True)
+    def flush() -> None:
+        if not batch:
+            return
+        stats = index_db.write_images(conn, store, album_id, batch)
+        conn.commit()
+        totals["photos_new"] += stats["photos_new"]
+        totals["faces_new"] += stats["faces_new"]
+        with _print_lock:
+            print(
+                f"  saved: {stats['photos_new']} photos, {stats['faces_new']} faces "
+                f"({totals['photos_new']} / {totals['faces_new']} this run)",
+                flush=True,
+            )
+        batch.clear()
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {ex.submit(_scan_one, i, u, enable_bib_ocr, provider): i for i, u in todo}
+            for fut in as_completed(futs):
+                res = fut.result()
+                batch.append(res)
+                done += 1
+                if len(batch) >= checkpoint_batch:
+                    flush()
+                if done % 25 == 0 or done == len(urls):
+                    with _print_lock:
+                        print(f"[{done}/{len(urls)}]", flush=True)
+        flush()
+    except BaseException:
+        flush()  # keep what finished; the rest resumes
+        index_db.set_scan_state(conn, album_id, "failed")
+        raise
+
+    index_db.set_scan_state(conn, album_id, "ready")
+    print(
+        f"\nDONE +{totals['photos_new']} photos +{totals['faces_new']} faces "
+        f"(album now {index_db.album_counts(conn, album_id)})",
+        flush=True,
+    )
+
+    if write_report:
+        written = index_db.export_report_to_file(conn, store, key, out_path)
+        print(f"report -> {out_path} ({written} images)", flush=True)
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Scan a URL list into a face+bib report JSON.")
+    ap = argparse.ArgumentParser(description="Scan a URL list into the index database.")
     ap.add_argument("urls_json")
-    ap.add_argument("out_report")
+    ap.add_argument("out_report", help="report JSON written once at the end")
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--no-bib-ocr", action="store_true")
+    bib = ap.add_mutually_exclusive_group()
+    bib.add_argument("--no-bib-ocr", dest="bib_ocr", action="store_false", default=None,
+                     help="override the event's setting for this run")
+    bib.add_argument("--bib-ocr", dest="bib_ocr", action="store_true", default=None)
     ap.add_argument("--provider", default="auto", choices=["auto", "cpu", "coreml"])
     ap.add_argument("--checkpoint-batch", type=int, default=500,
-                    help="Save progress every N photos so a killed scan resumes (0 disables)")
+                    help="Commit every N photos so a killed scan resumes (0 disables)")
+    ap.add_argument("--db", help="index database (default index.db)")
+    ap.add_argument("--vectors", help="vector file (default embeddings.f32 beside it)")
+    ap.add_argument("--event-label", help="which event these photos belong to")
+    ap.add_argument("--retry-errors", action="store_true",
+                    help="re-scan photos a previous run could not download")
+    ap.add_argument("--no-report", action="store_true",
+                    help="skip the JSON export (the database already has everything)")
     args = ap.parse_args()
     return scan(Path(args.urls_json), Path(args.out_report),
-                enable_bib_ocr=not args.no_bib_ocr, provider=args.provider, workers=args.workers,
-                checkpoint_batch=args.checkpoint_batch if args.checkpoint_batch > 0 else 10**9)
+                enable_bib_ocr=args.bib_ocr, provider=args.provider, workers=args.workers,
+                checkpoint_batch=args.checkpoint_batch if args.checkpoint_batch > 0 else 10**9,
+                db=args.db, vectors=args.vectors, event_label=args.event_label,
+                retry_errors=args.retry_errors, write_report=not args.no_report)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,13 @@
 #!/bin/bash
 # Scan one album's URL list and build its people index.
 #
-# Usage: ./scan_album.sh <reports_dir>/<name>.urls.json [workers]
-#   writes <reports_dir>/<name>.json and <name>.persons.json
+# Usage: [EVENT_LABEL="<race>"] ./scan_album.sh <reports_dir>/<name>.urls.json [workers]
+#   writes into index.db, then <reports_dir>/<name>.json and <name>.persons.json
+#
+# EVENT_LABEL is which event the photos belong to, and must match the label in
+# config.yaml's race_reports. Several albums of one race (the Redmond locations)
+# share a label on purpose. Without it the album title in the URL list is used,
+# which is right for a one-album race and wrong for everything else.
 #
 # Runs at low priority inside a memory-capped cgroup: this box also serves other
 # people's applications, and an uncapped scan of 24MP originals once grew to 13 GB
@@ -23,10 +28,13 @@ echo "[$(date -Is)] scanning $(python3 -c "import json;print(len(json.load(open(
 sudo -n systemd-run --scope --quiet -p MemoryMax=7G --uid="$(id -un)" \
   --working-directory="$PWD" \
   nice -n 15 .venv/bin/python src/scan_url_list.py "$URLS" "$PART" \
-  --workers "$WORKERS" --provider cpu 2>&1 \
+  --workers "$WORKERS" --provider cpu ${EVENT_LABEL:+--event-label "$EVENT_LABEL"} 2>&1 \
   | grep --line-buffered -vE 'FutureWarning|tform\.estimate|find model|Applied providers|set det-size'
 
-grep -q '"summary"' "$PART" || { echo "[$(date -Is)] scan did not finish; checkpoint kept at $PART"; exit 1; }
+# The scan's own record is in the database now; this file is the export it
+# writes at the end, so its absence means the scan did not reach the end.
+# Re-running resumes from what the database already holds.
+grep -q '"summary"' "$PART" 2>/dev/null || { echo "[$(date -Is)] scan did not finish; re-run to resume (progress is in index.db)"; exit 1; }
 mv "$PART" "$REPORT"
 
 echo "[$(date -Is)] building people index"

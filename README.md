@@ -236,6 +236,35 @@ On the server run the import the way scans run — a 341 MB report parses to a
 couple of GB of Python objects, and the box serves other people's applications:
 `sudo -n systemd-run --scope -p MemoryMax=7G --uid=paulsun nice -n 15 ...`
 
+### Scanning writes into it directly
+
+`scan_album.sh` (and `scan_url_list.py` under it) commits each batch of results
+to the database and writes the report JSON once at the end, for the people index
+and the archive:
+
+```bash
+EVENT_LABEL="Redmond Harvest Half 2026" ./scan_album.sh reports_redmond_startline/redmond-startline.urls.json 3
+```
+
+`EVENT_LABEL` must match the label in `config.yaml`'s `race_reports`; several
+albums of one race share it on purpose. Without it the album title from the URL
+list is used, which is right only for a one-album race.
+
+Resuming is `SELECT source_url FROM photo WHERE album_id = ?`, so re-running the
+same command picks up where a killed scan stopped. Photos that failed to
+download are recorded too and not retried — pass `--retry-errors` for those.
+Bib OCR follows `event.bib_ocr_enabled` unless `--bib-ocr` / `--no-bib-ocr`
+overrides it for one run.
+
+`album.scan_state` is `scanning` while a scan runs, `ready` when it finishes and
+`failed` if it died, so a half-written album is distinguishable from a finished
+one.
+
+The Playwright album downloader (`shared_album_downloader.py`) still writes only
+JSON. It is the URL-discovery path for Google Photos albums; scanning has run
+through `scan_url_list.py` since the queue scripts were written, so its own scan
+loop is not on the live path.
+
 ### What lives where
 
 | | |

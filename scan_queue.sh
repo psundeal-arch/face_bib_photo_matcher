@@ -15,7 +15,8 @@ for SLUG in bearcreek 85thstbridge redmondcityhall 116thbridge finishline4; do
   if [ -s "$OUT" ]; then echo "[$(date -Is)] SKIP $SLUG (report exists)"; continue; fi
   N=$(python3 -c "import json;print(len(json.load(open('$URLS'))['urls']))")
   echo "[$(date -Is)] === $SLUG: $N photos ==="
-  .venv/bin/python src/scan_url_list.py "$URLS" "$OUT.part" --workers 4 --provider cpu 2>&1 \
+  .venv/bin/python src/scan_url_list.py "$URLS" "$OUT.part" --workers 4 --provider cpu \
+    --event-label "Redmond Harvest Half 2026" 2>&1 \
     | grep --line-buffered -E '^\[|DONE|Error|Traceback'
   if [ -s "$OUT.part" ]; then
     mv "$OUT.part" "$OUT"     # only publish a complete report
