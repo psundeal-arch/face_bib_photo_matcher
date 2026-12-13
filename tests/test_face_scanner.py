@@ -169,3 +169,59 @@ class TestLabelBelowBib(unittest.TestCase):
         number = (0.0, 0.0, 60.0, 30.0)
         lines = [("A04", 0.99, number), ("open-mix", 0.9, (0.0, 35.0, 80.0, 50.0))]
         self.assertEqual(fs._label_below(number, lines), "OPEN-MIX")
+
+
+class TestIntraOpThreads(unittest.TestCase):
+    """onnxruntime opens one compute thread per core unless told otherwise, and
+    a scan runs several workers each holding their own models."""
+
+    def setUp(self) -> None:
+        self.addCleanup(fs.set_intra_op_threads, fs.get_intra_op_threads())
+
+    def test_zero_and_none_mean_the_runtime_default(self) -> None:
+        for value in (None, 0, -1):
+            fs.set_intra_op_threads(value)
+            self.assertIsNone(fs.get_intra_op_threads())
+
+    def test_the_option_reaches_the_session_and_is_removed_after(self) -> None:
+        ort = __import__("onnxruntime")
+        original = ort.InferenceSession.__init__
+        seen = []
+
+        def fake_init(self, path_or_bytes, sess_options=None, providers=None, **kwargs):
+            seen.append(sess_options.intra_op_num_threads if sess_options else None)
+
+        ort.InferenceSession.__init__ = fake_init
+        try:
+            with fs._session_options(2):
+                ort.InferenceSession("model.onnx")
+            ort.InferenceSession("model.onnx")  # outside the block
+        finally:
+            ort.InferenceSession.__init__ = original
+
+        self.assertEqual(seen, [2, None])
+
+    def test_session_options_already_given_are_left_alone(self) -> None:
+        ort = __import__("onnxruntime")
+        original = ort.InferenceSession.__init__
+        seen = []
+
+        def fake_init(self, path_or_bytes, sess_options=None, providers=None, **kwargs):
+            seen.append(sess_options.intra_op_num_threads)
+
+        ort.InferenceSession.__init__ = fake_init
+        mine = ort.SessionOptions()
+        mine.intra_op_num_threads = 7
+        try:
+            with fs._session_options(2):
+                ort.InferenceSession("model.onnx", sess_options=mine)
+        finally:
+            ort.InferenceSession.__init__ = original
+
+        self.assertEqual(seen, [7])
+
+    def test_without_a_thread_count_nothing_is_patched(self) -> None:
+        ort = __import__("onnxruntime")
+        before = ort.InferenceSession.__init__
+        with fs._session_options(None):
+            self.assertIs(ort.InferenceSession.__init__, before)

@@ -333,6 +333,52 @@ Script: `src/benchmark_face_scanner.py`
 
 Compare scan duration across different InsightFace config combinations on the same input image set.
 
+### Parallelism sweep
+
+`--parallel-sweep` runs the real thing — several worker threads, each with its
+own models — over a directory of already-downloaded images, and reports
+photos/minute and peak memory instead of per-image latency:
+
+```bash
+python3 src/benchmark_face_scanner.py /tmp/bench_images \
+  --parallel-sweep "1x1,3,3x2,4x2" --config "prod|cpu|buffalo_l|640|true"
+```
+
+`workers x threads`; a bare number leaves onnxruntime at its default of one
+thread per core. Measured on the 8-vCPU server over 30 Redmond photos at the
+`det_size` the scanner actually uses, 640 — the same 149 faces a real scan of
+those photos finds:
+
+| workers × threads | with bib OCR | without bib OCR | peak RSS (OCR on) |
+| --- | --- | --- | --- |
+| 1 × 1 | 16.3/min | 49.7/min | 965 MB |
+| 3 × default (8) | 21.9/min | 109.0/min | 2,404 MB |
+| **3 × 2** | **22.7/min** | **153.3/min** | 3,042 MB |
+| 4 × 2 | 21.0/min | 151.3/min | 3,779 MB |
+
+Three workers at two threads each is best in both modes, and `scan_album.sh`
+passes it. The box has 8 vCPUs and onnxruntime defaults to one thread per core,
+so three workers were asking for 24 between them: fixing that is worth 41% on
+the no-OCR path and 4% with OCR. A fourth worker costs 700 MB and returns
+nothing.
+
+**Bib OCR is the whole cost**: 6.8× slower, and it barely parallelizes — one
+worker to three buys 39% with OCR against 3.1× without — because RapidOCR does
+its work in Python and holds the GIL. A photo with ten faces runs eleven OCR
+passes, one per torso crop plus the whole frame, against one detection pass.
+Turning OCR off for an event with no numbers (`event.bib_ocr_enabled`) is worth
+more than any threading change.
+
+Downloading is not the bottleneck: the same 30 photos scanned end to end,
+fetched over the network, took 76 s against 79 s for the local files, so the
+three workers already hide the network behind each other's compute. A
+prefetch queue would buy nothing.
+
+To make OCR races faster the lever is processes, not threads (the GIL is the
+wall) — or less OCR work, e.g. skipping torso crops for faces too small to
+carry a readable number. Neither is worth doing before there is a way to
+measure what it costs in recall.
+
 ### Quick example
 
 ```bash

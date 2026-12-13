@@ -34,6 +34,7 @@ from vector_store import VectorStore  # noqa: E402
 from face_scanner import (  # noqa: E402
     create_insightface_app,
     process_image,
+    set_intra_op_threads,
 )
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
@@ -96,7 +97,11 @@ def scan(
     event_label: Optional[str] = None,
     retry_errors: bool = False,
     write_report: bool = True,
+    intra_op_threads: Optional[int] = None,
 ) -> int:
+    # Each worker holds its own models, and onnxruntime gives every model a
+    # thread per core unless told otherwise: 3 workers on 8 cores asked for 24.
+    set_intra_op_threads(intra_op_threads)
     src = json.loads(urls_json.read_text(encoding="utf-8"))
     urls = src.get("urls", [])
     if not urls:
@@ -203,6 +208,8 @@ def main() -> int:
     ap.add_argument("--event-label", help="which event these photos belong to")
     ap.add_argument("--retry-errors", action="store_true",
                     help="re-scan photos a previous run could not download")
+    ap.add_argument("--intra-op-threads", type=int, default=None,
+                    help="threads per model (default: one per core, onnxruntime's own)")
     ap.add_argument("--no-report", action="store_true",
                     help="skip the JSON export (the database already has everything)")
     args = ap.parse_args()
@@ -210,7 +217,8 @@ def main() -> int:
                 enable_bib_ocr=args.bib_ocr, provider=args.provider, workers=args.workers,
                 checkpoint_batch=args.checkpoint_batch if args.checkpoint_batch > 0 else 10**9,
                 db=args.db, vectors=args.vectors, event_label=args.event_label,
-                retry_errors=args.retry_errors, write_report=not args.no_report)
+                retry_errors=args.retry_errors, write_report=not args.no_report,
+                intra_op_threads=args.intra_op_threads)
 
 
 if __name__ == "__main__":

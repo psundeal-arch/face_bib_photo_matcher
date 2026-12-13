@@ -9,6 +9,10 @@
 # share a label on purpose. Without it the album title in the URL list is used,
 # which is right for a one-album race and wrong for everything else.
 #
+# Three workers at two threads each measured fastest on this 8-vCPU box, with
+# and without bib OCR; onnxruntime would otherwise give each worker's models a
+# thread per core, so three workers asked for 24. See README, "Parallelism sweep".
+#
 # Runs at low priority inside a memory-capped cgroup: this box also serves other
 # people's applications, and an uncapped scan of 24MP originals once grew to 13 GB
 # and set off the kernel's OOM killer. Exits non-zero, without publishing anything,
@@ -28,8 +32,9 @@ echo "[$(date -Is)] scanning $(python3 -c "import json;print(len(json.load(open(
 sudo -n systemd-run --scope --quiet -p MemoryMax=7G --uid="$(id -un)" \
   --working-directory="$PWD" \
   nice -n 15 .venv/bin/python src/scan_url_list.py "$URLS" "$PART" \
-  --workers "$WORKERS" --provider cpu ${EVENT_LABEL:+--event-label "$EVENT_LABEL"} 2>&1 \
-  | grep --line-buffered -vE 'FutureWarning|tform\.estimate|find model|Applied providers|set det-size'
+  --workers "$WORKERS" --intra-op-threads "${INTRA_OP_THREADS:-2}" --provider cpu \
+  ${EVENT_LABEL:+--event-label "$EVENT_LABEL"} 2>&1 \
+  | grep --line-buffered -vE 'FutureWarning|tform\.estimate|find model|model ignore|Applied providers|set det-size'
 
 # The scan's own record is in the database now; this file is the export it
 # writes at the end, so its absence means the scan did not reach the end.

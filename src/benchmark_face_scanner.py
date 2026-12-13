@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-"""Benchmark face scanning duration across different InsightFace configs."""
+"""Benchmark face scanning: per-image configs, or whole-pool throughput.
+
+`--parallel-sweep` measures what a real scan does -- several worker threads,
+each with its own models -- across worker counts and per-model thread counts.
+The scan was parallel long before anyone measured it: 3 workers on an 8-core
+box, with onnxruntime defaulting to one thread per core inside each model,
+asked for 24 compute threads.
+"""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import os
 import statistics
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
@@ -16,6 +26,7 @@ from face_scanner import (
     DEFAULT_INSIGHTFACE_MODEL_NAME,
     DEFAULT_INSIGHTFACE_PROVIDER,
     create_insightface_app,
+    set_intra_op_threads,
     is_cv2_available,
     is_insightface_available,
     is_rapidocr_available,
@@ -297,6 +308,153 @@ def write_csv(path: Path, results: List[BenchmarkResult]) -> None:
             )
 
 
+
+# --------------------------------------------------------------------------
+# parallel sweep
+
+
+@dataclass
+class SweepResult:
+    workers: int
+    threads: Optional[int]
+    images: int
+    seconds: float
+    per_minute: float
+    peak_rss_mb: Optional[float]
+    faces: int
+    errors: int
+    load_after: Optional[float]
+
+
+def _rss_mb() -> Optional[float]:
+    """This process's resident memory, read where the OS exposes it."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            pages = int(fh.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") / 1e6
+    except Exception:
+        try:
+            import resource
+
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # Linux reports kilobytes, macOS bytes.
+            return peak / 1e6 if sys.platform == "darwin" else peak / 1e3
+        except Exception:
+            return None
+
+
+class _RssSampler:
+    """Peak memory while one combination runs.
+
+    ru_maxrss is a high-water mark for the whole process, so it cannot tell a
+    later combination from an earlier, heavier one; sampling can.
+    """
+
+    def __init__(self, interval: float = 0.25) -> None:
+        self.interval = interval
+        self.peak: Optional[float] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def __enter__(self) -> "_RssSampler":
+        def run() -> None:
+            while not self._stop.wait(self.interval):
+                value = _rss_mb()
+                if value is not None and (self.peak is None or value > self.peak):
+                    self.peak = value
+
+        self.peak = _rss_mb()
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+
+def run_parallel_once(
+    config: ScanConfig, images: List[Path], workers: int, threads: Optional[int]
+) -> SweepResult:
+    set_intra_op_threads(threads)
+    local = threading.local()
+
+    def worker_app() -> object:
+        app = getattr(local, "app", None)
+        if app is None:
+            app = create_insightface_app(
+                config.det_size, model_name=config.model_name, provider_mode=config.provider
+            )
+            local.app = app
+        return app
+
+    def scan_one(path: Path) -> Dict[str, object]:
+        return process_image(path, worker_app(), config.enable_bib_ocr)
+
+    # Warm one model first: otherwise the first combination pays for the model
+    # files entering the page cache and looks slower than it is.
+    create_insightface_app(
+        config.det_size, model_name=config.model_name, provider_mode=config.provider
+    )
+
+    faces = errors = 0
+    with _RssSampler() as sampler:
+        start = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for result in pool.map(scan_one, images):
+                if result.get("status") == "ok":
+                    faces += int(result.get("face_count") or 0)
+                else:
+                    errors += 1
+        seconds = time.perf_counter() - start
+
+    try:
+        load_after = os.getloadavg()[0]
+    except Exception:
+        load_after = None
+
+    return SweepResult(
+        workers=workers,
+        threads=threads,
+        images=len(images),
+        seconds=seconds,
+        per_minute=len(images) / seconds * 60 if seconds else 0.0,
+        peak_rss_mb=sampler.peak,
+        faces=faces,
+        errors=errors,
+        load_after=load_after,
+    )
+
+
+def parse_sweep_item(text: str) -> Tuple[int, Optional[int]]:
+    """`workers[xthreads]`, e.g. 3x2 or 4 (4 workers, onnxruntime's default)."""
+    part = text.strip().lower().replace("*", "x")
+    if "x" in part:
+        workers_raw, threads_raw = part.split("x", 1)
+        return int(workers_raw), int(threads_raw)
+    return int(part), None
+
+
+def print_sweep(results: List[SweepResult], config: ScanConfig) -> None:
+    print(
+        f"\nparallel sweep: {config.label} "
+        f"(provider={config.provider} model={config.model_name} "
+        f"det={config.det_size} bib_ocr={'on' if config.enable_bib_ocr else 'off'})"
+    )
+    header = f"{'workers':>7} {'threads':>8} {'photos/min':>11} {'seconds':>8} {'peak RSS':>10} {'faces':>7} {'load':>6}"
+    print(header)
+    print("-" * len(header))
+    best = max((r.per_minute for r in results), default=0.0)
+    for r in results:
+        threads = str(r.threads) if r.threads else "default"
+        rss = f"{r.peak_rss_mb:.0f} MB" if r.peak_rss_mb is not None else "-"
+        load = f"{r.load_after:.1f}" if r.load_after is not None else "-"
+        mark = "  <-- best" if best and r.per_minute == best else ""
+        print(f"{r.workers:>7} {threads:>8} {r.per_minute:>11.1f} {r.seconds:>8.1f} "
+              f"{rss:>10} {r.faces:>7} {load:>6}{mark}")
+
+
 def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Benchmark face scanning duration across multiple InsightFace configs."
@@ -305,6 +463,15 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         "inputs",
         nargs="+",
         help="Image files or directories to benchmark (directories are scanned for images).",
+    )
+    parser.add_argument(
+        "--parallel-sweep",
+        default="",
+        help=(
+            "Measure pool throughput instead of per-image latency. Comma-separated "
+            "workers[xthreads] combinations, e.g. 1x1,3x2,4x2,3 (bare number = "
+            "onnxruntime's default of one thread per core)."
+        ),
     )
     parser.add_argument(
         "--recursive",
@@ -358,6 +525,14 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         print("At least one config enables OCR but rapidocr-onnxruntime is unavailable.")
         print("Install with: pip install rapidocr-onnxruntime")
         return 2
+
+    if args.parallel_sweep:
+        combos = [parse_sweep_item(item) for item in args.parallel_sweep.split(",") if item.strip()]
+        config = configs[0]
+        print(f"Sweeping {len(combos)} combination(s) over {len(images)} image(s)")
+        results = [run_parallel_once(config, images, workers, threads) for workers, threads in combos]
+        print_sweep(results, config)
+        return 0
 
     print(f"Benchmarking {len(images)} image(s) across {len(configs)} config(s)")
     results = [benchmark_one(c, images, repeats=args.repeat, warmup=args.warmup) for c in configs]

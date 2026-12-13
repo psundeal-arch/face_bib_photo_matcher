@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -135,13 +136,72 @@ def is_insightface_available() -> bool:
     return FaceAnalysis is not None
 
 
+_INTRA_OP_THREADS: Optional[int] = None
+_SESSION_PATCH_LOCK = threading.Lock()
+
+
+def set_intra_op_threads(threads: Optional[int]) -> None:
+    """How many threads each model may use inside one inference.
+
+    onnxruntime defaults to one per core, and a scan runs several workers each
+    with their own models: 3 workers on an 8-core box asked for 24 compute
+    threads. Models and OCR engines built after this call use the new value.
+    """
+    global _INTRA_OP_THREADS
+    _INTRA_OP_THREADS = int(threads) if threads and int(threads) > 0 else None
+
+
+def get_intra_op_threads() -> Optional[int]:
+    return _INTRA_OP_THREADS
+
+
+@contextmanager
+def _session_options(threads: Optional[int]):
+    """Make onnxruntime sessions honour `threads` while this block runs.
+
+    insightface builds its sessions itself and passes no session options
+    through, so the option is injected where the session is constructed. The
+    lock is because scan workers build their models concurrently, and the patch
+    is global while it is installed.
+    """
+    if not threads:
+        yield
+        return
+    try:
+        import onnxruntime as ort
+    except Exception:
+        yield
+        return
+
+    with _SESSION_PATCH_LOCK:
+        original = ort.InferenceSession.__init__
+
+        def with_threads(self, path_or_bytes, sess_options=None, providers=None, **kwargs):
+            if sess_options is None:
+                sess_options = ort.SessionOptions()
+                sess_options.intra_op_num_threads = int(threads)
+            return original(self, path_or_bytes, sess_options=sess_options,
+                            providers=providers, **kwargs)
+
+        ort.InferenceSession.__init__ = with_threads
+        try:
+            yield
+        finally:
+            ort.InferenceSession.__init__ = original
+
+
 def _get_ocr_engine() -> Optional[Any]:
     if RapidOCR is None:
         return None
     engine = getattr(_OCR_TLS, "engine", None)
     if engine is not None:
         return engine
-    _OCR_TLS.engine = RapidOCR()
+    options = {}
+    if _INTRA_OP_THREADS:
+        # RapidOCR takes this directly; its three models would otherwise each
+        # open a thread pool the size of the machine.
+        options = {"intra_op_num_threads": int(_INTRA_OP_THREADS)}
+    _OCR_TLS.engine = RapidOCR(**options)
     return _OCR_TLS.engine
 
 
@@ -427,14 +487,21 @@ def create_insightface_app(
     else:
         raise ValueError(f"Unsupported insightface provider mode: {provider_mode}")
 
-    app = FaceAnalysis(name=model_name, providers=providers)
-    if providers is None:
-        try:
-            app.prepare(ctx_id=0, det_size=(det_size, det_size))
-        except Exception:
+    with _session_options(_INTRA_OP_THREADS):
+        # buffalo_l ships five models; we read boxes, scores and embeddings, so
+        # the landmark and gender/age models are weight and startup time spent
+        # on nothing. The recognition model is untouched, so embeddings -- and
+        # the face hashes derived from them -- do not change.
+        app = FaceAnalysis(
+            name=model_name, providers=providers, allowed_modules=["detection", "recognition"]
+        )
+        if providers is None:
+            try:
+                app.prepare(ctx_id=0, det_size=(det_size, det_size))
+            except Exception:
+                app.prepare(ctx_id=-1, det_size=(det_size, det_size))
+        else:
             app.prepare(ctx_id=-1, det_size=(det_size, det_size))
-    else:
-        app.prepare(ctx_id=-1, det_size=(det_size, det_size))
     return app
 
 
