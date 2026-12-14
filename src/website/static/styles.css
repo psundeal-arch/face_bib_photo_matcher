@@ -785,25 +785,27 @@ pre {
   text-decoration: none;
 }
 
+/* The box alone. The word "Pick" beside it said what a tick box already
+   says, on every card of a page. It stays as the label a screen reader
+   reads and the tooltip a pointer finds. */
 .thumb-select {
   position: absolute;
   top: 8px;
   left: 8px;
   z-index: 2;
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  border-radius: 999px;
+  padding: 5px;
+  border-radius: 8px;
   background: rgba(255, 255, 255, 0.95);
-  color: #182230;
-  font-size: 13px;
-  font-weight: 700;
+  cursor: pointer;
 }
 
 .thumb-select-checkbox {
-  width: 16px;
-  height: 16px;
+  display: block;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  cursor: pointer;
 }
 
 .thumb-image {

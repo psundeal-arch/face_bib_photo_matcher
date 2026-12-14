@@ -73,9 +73,8 @@
         <article class="thumb-card{{ ' thumb-card-extra' if item.extra else '' }}"
                  data-moment="{{ item.moment }}"{{ ' hidden' | safe if item.extra else '' }}>
           <div class="thumb-link">
-            <label class="thumb-select">
-              <input type="checkbox" class="thumb-select-checkbox" data-photo-index="{{ loop.index0 }}" data-moment="{{ item.moment }}"{{ '' if item.extra else ' checked' }} />
-              Pick
+            <label class="thumb-select" title="Pick this photograph">
+              <input type="checkbox" class="thumb-select-checkbox" aria-label="Pick this photograph" data-photo-index="{{ loop.index0 }}" data-moment="{{ item.moment }}"{{ '' if item.extra else ' checked' }} />
             </label>
             {% if folded %}
             <button type="button" class="thumb-burst-badge" data-open-moment="{{ item.moment }}"
