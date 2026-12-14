@@ -216,3 +216,88 @@ class TestOutlivingAReClustering(MergeCase):
         self.conn.execute("UPDATE person SET status='hidden' WHERE person_id='psmall'")
         self.conn.commit()
         self.assertEqual(index_db._unhide_a_regrouped_person(self.conn, "psmall"), 1)
+
+
+class TestTheCardOfAMergedPerson(MergeCase):
+    """The clustering stores a face for each grouping it found. A merged
+    person inherits the survivor's, which is half of them."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.photo("far", [self.face("hfar", box=(10, 10, 50, 50))])     # 40px
+        self.photo("near", [self.face("hnear", box=(10, 10, 140, 140))])  # 130px
+        self.person("pfar", ["hfar"])
+        self.person("pnear", ["hnear"])
+        for pid, name in (("pfar", "far"), ("pnear", "near")):
+            self.conn.execute(
+                "UPDATE person_event SET rep_json = ? WHERE person_id = ?",
+                ('{"image_name": "%s", "face_preview_url": "u/%s"}' % (name, name), pid))
+        self.conn.commit()
+
+    def test_the_card_takes_the_half_the_camera_was_nearest_to(self) -> None:
+        identity_merge.record_merge(self.conn, "pfar", "pnear", NOW, into="pfar")
+        people = gallery_db.persons_for_event(self.gallery(), self.event_id)
+        self.assertEqual(len(people), 1)
+        self.assertEqual(people[0]["representative"]["image_name"], "near")
+        self.assertEqual(self.detail("pfar")["representative"]["image_name"], "near")
+
+    def test_an_unmerged_person_keeps_the_face_they_had(self) -> None:
+        detail = self.detail("pfar")
+        self.assertEqual(detail["representative"]["image_name"], "far")
+
+    def test_taking_the_merge_back_gives_each_their_own_face_again(self) -> None:
+        identity_merge.record_merge(self.conn, "pfar", "pnear", NOW, into="pfar")
+        identity_merge.record_unmerge(self.conn, "pnear", NOW)
+        self.assertEqual(self.detail("pfar")["representative"]["image_name"], "far")
+        self.assertEqual(self.detail("pnear")["representative"]["image_name"], "near")
+
+
+class TestTheCardNeverSitsOnAnEmptyFace(MergeCase):
+    def test_a_face_below_the_quality_bar_is_passed_over(self) -> None:
+        """16 of 319 cards sat on a projection screen or a photograph of a
+        photograph, because the detector was sure of them."""
+        self.photo("screen", [self.face("hscreen", sharpness=3.0, det=0.99)])
+        self.photo("real", [self.face("hreal", sharpness=400.0, det=0.80)])
+        self.person("p1", ["hscreen", "hreal"])
+        self.conn.execute("UPDATE person_event SET rep_json = NULL")
+        self.conn.commit()
+        people = gallery_db.persons_for_event(self.gallery(), self.event_id)
+        self.assertEqual(people[0]["representative"]["image_name"], "real")
+
+    def test_a_face_nobody_measured_still_counts(self) -> None:
+        self.photo("unmeasured", [{"face_hash": "hu", "det_score": 0.95,
+                                   "bbox": [10, 10, 50, 50], "embedding": [0.3] * 512}])
+        self.person("p2", ["hu"])
+        self.conn.execute("UPDATE person_event SET rep_json = NULL")
+        self.conn.commit()
+        people = gallery_db.persons_for_event(self.gallery(), self.event_id)
+        self.assertEqual(people[0]["representative"]["image_name"], "unmeasured")
+
+
+class TestACardStoredOnAnEmptyFace(MergeCase):
+    """The clustering chose each card before faces were measured, and chose
+    by the detector alone -- which is perfectly sure of a projection."""
+
+    def test_the_stored_face_is_dropped_when_it_is_below_the_bar(self) -> None:
+        self.photo("screen", [self.face("hscreen", sharpness=3.0, det=0.99)])
+        self.photo("real", [self.face("hreal", sharpness=400.0, det=0.80)])
+        self.person("p1", ["hscreen", "hreal"])
+        self.conn.execute(
+            """UPDATE person_event SET rep_json = ?
+                WHERE person_id = 'p1'""",
+            ('{"image_name": "screen", "source_url": "https://lh3/pw/screen"}',))
+        self.conn.commit()
+        people = gallery_db.persons_for_event(self.gallery(), self.event_id)
+        self.assertEqual(people[0]["representative"]["image_name"], "real")
+        self.assertEqual(self.detail("p1")["representative"]["image_name"], "real")
+
+    def test_a_stored_face_above_the_bar_is_kept(self) -> None:
+        self.photo("good", [self.face("hgood", sharpness=400.0, det=0.80)])
+        self.photo("other", [self.face("hother", sharpness=900.0, det=0.95)])
+        self.person("p2", ["hgood", "hother"])
+        self.conn.execute(
+            """UPDATE person_event SET rep_json = ? WHERE person_id = 'p2'""",
+            ('{"image_name": "good", "source_url": "https://lh3/pw/good"}',))
+        self.conn.commit()
+        people = gallery_db.persons_for_event(self.gallery(), self.event_id)
+        self.assertEqual(people[0]["representative"]["image_name"], "good")

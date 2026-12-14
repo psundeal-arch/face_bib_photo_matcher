@@ -251,3 +251,51 @@ def replay(conn: sqlite3.Connection) -> Dict[str, Any]:
                 stats["detached"] += 1
     conn.commit()
     return stats
+
+
+def closest_photographed(conn: sqlite3.Connection, person_id: str) -> str:
+    """Which half of a merged person was photographed closest.
+
+    The clustering stores the face it chose for each grouping it found, and
+    a merged person inherits the survivor's -- which is half of them. Both
+    pairs the gallery turned up first split along the same line: one half
+    always in sunglasses, and that half also the one shot from further away
+    (56 pixels against 130, 43 against 118). So the card takes the face the
+    clustering chose for whichever half the camera was nearest to.
+    """
+    group = merged_group(conn, person_id)
+    if len(group) == 1:
+        return group[0]
+    widest, best = group[0], -1.0
+    for pid in group:
+        widths = sorted(
+            float(r["w"])
+            for r in conn.execute(
+                """SELECT f.bbox_r - f.bbox_l AS w
+                     FROM person_face pf JOIN face f ON f.face_id = pf.face_id
+                    WHERE pf.person_id = ? AND f.bbox_l IS NOT NULL""",
+                (pid,),
+            )
+        )
+        if not widths:
+            continue
+        median = widths[len(widths) // 2]
+        if median > best:
+            widest, best = pid, median
+    return widest
+
+
+def group_rep_json(
+    conn: sqlite3.Connection, person_id: str, own: Optional[str]
+) -> Optional[str]:
+    """The stored card face for a person, through any merge."""
+    chosen = closest_photographed(conn, person_id)
+    if chosen == person_id:
+        return own
+    row = conn.execute(
+        """SELECT rep_json FROM person_event
+            WHERE person_id = ? AND rep_json IS NOT NULL
+            ORDER BY photo_count DESC LIMIT 1""",
+        (chosen,),
+    ).fetchone()
+    return str(row["rep_json"]) if row and row["rep_json"] else own

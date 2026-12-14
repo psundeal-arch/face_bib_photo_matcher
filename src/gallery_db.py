@@ -24,6 +24,7 @@ import numpy as np
 
 import bursts
 import identity_merge
+from face_quality import MIN_SHARPNESS
 
 _LOCAL = threading.local()
 
@@ -782,6 +783,32 @@ def photo_detail(
 # people
 
 
+# The face on somebody's card: the one the detector was surest of, among
+# those with something actually in them.
+#
+# The quality floor is the only change from asking the detector alone, and
+# it earns its place: 16 of this gallery's 319 cards sat on a face below the
+# bar -- a projection screen, a photograph of a photograph -- and no other
+# card moves.
+#
+# Size looked like the better measure and is not. Choosing the biggest face
+# above the bar raises the median card face from 98 to 156 pixels but moves
+# 266 of the 319 cards and drops the median detection score from 0.88 to
+# 0.81: big faces turned away, looking down, or thrown on a wall. What makes
+# a card is a face looking at the camera, which is what the detector is
+# surest of.
+#
+# Sharpness cannot do the choosing either, only the floor: it is measured on
+# a crop shrunk to 112 pixels, so a crisp 41-pixel face scores 2551 where a
+# 173-pixel one scores 728. A face nobody measured gets the benefit of the
+# doubt, as everywhere else.
+BEST_FACE_FIRST = (
+    "(f.bbox_l IS NULL), "
+    f"(COALESCE(f.sharpness, 1e9) < {MIN_SHARPNESS}), "
+    "f.det_score DESC, f.face_id"
+)
+
+
 def _column(row: sqlite3.Row, name: str) -> Any:
     """A column that an older database may not have yet.
 
@@ -808,7 +835,7 @@ def person_count(conn: sqlite3.Connection, event_id: int) -> int:
 
 # One row per person: their best face, preferring one with a stored box, since
 # only those can be cropped to a head and shoulders.
-_REPRESENTATIVE_SQL = """
+_REPRESENTATIVE_SQL = f"""
 WITH ranked AS (
   SELECT COALESCE(pr.merged_into, pf.person_id) AS person_id,
          f.face_id, f.det_score,
@@ -819,7 +846,7 @@ WITH ranked AS (
            -- the two halves. Merging always points at a final survivor, so
            -- one step is the whole chain.
            PARTITION BY COALESCE(pr.merged_into, pf.person_id)
-           ORDER BY (f.bbox_l IS NULL), f.det_score DESC, f.face_id
+           ORDER BY {BEST_FACE_FIRST}
          ) AS rn
     FROM person_face pf
     JOIN person pr ON pr.person_id = pf.person_id
@@ -843,6 +870,40 @@ def _face_url(rep_json: Optional[str]) -> str:
     if not isinstance(rep, dict):
         return ""
     return str(rep.get("face_preview_url") or "")
+
+
+def _cards_on_an_empty_face(
+    conn: sqlite3.Connection, event_id: int, person_id: Optional[str] = None
+) -> set:
+    """People whose stored card face has nothing in it.
+
+    The clustering chose each card before faces were measured, and it chose
+    by the detector alone -- so 16 of this gallery's 319 cards sat on a
+    projection screen or a photograph of a photograph, which the detector is
+    perfectly sure of. Where its choice is below the bar the card falls back
+    to the best measured face instead.
+    """
+    where = ["pe.event_id = ?", "pe.rep_json IS NOT NULL"]
+    params: List[Any] = [event_id]
+    if person_id is not None:
+        where.append("pe.person_id = ?")
+        params.append(person_id)
+    try:
+        rows = conn.execute(
+            f"""SELECT pe.person_id
+                  FROM person_event pe
+                  JOIN photo p ON p.source_url = json_extract(pe.rep_json, '$.source_url')
+                  JOIN face f ON f.photo_id = p.photo_id
+                  JOIN person_face pf
+                    ON pf.face_id = f.face_id AND pf.person_id = pe.person_id
+                 WHERE {' AND '.join(where)}
+                 GROUP BY pe.person_id
+                HAVING MAX(COALESCE(f.sharpness, 1e9)) < ?""",
+            params + [MIN_SHARPNESS],
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return set()  # a build without JSON1: leave every card as it is
+    return {str(r["person_id"]) for r in rows}
 
 
 def _representative(
@@ -910,6 +971,7 @@ def persons_for_event(conn: sqlite3.Connection, event_id: int) -> List[Dict[str,
         str(row["person_id"]): row for row in conn.execute(_REPRESENTATIVE_SQL, (event_id,))
     }
 
+    empty_faced = _cards_on_an_empty_face(conn, event_id)
     persons: List[Dict[str, Any]] = []
     for row in conn.execute(
         """SELECT pe.*, p.status FROM person_event pe
@@ -931,7 +993,14 @@ def persons_for_event(conn: sqlite3.Connection, event_id: int) -> List[Dict[str,
                     else None
                 ),
                 "division": row["division"] if has_bibs else None,
-                "representative": _representative(rep, _column(row, "rep_json")),
+                "representative": _representative(
+                    rep,
+                    None
+                    if person_id in empty_faced
+                    else identity_merge.group_rep_json(
+                        conn, person_id, _column(row, "rep_json")
+                    ),
+                ),
             }
         )
 
@@ -1036,20 +1105,27 @@ def person_detail(
 
     photos, moment_count = bursts.fold_into_cards(_photographs_of(conn, person_id))
 
+    group = identity_merge.merged_group(conn, person_id)
+    held = ",".join("?" * len(group))
     candidate = conn.execute(
-        """SELECT f.face_id, f.det_score, f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b,
-                  p.source_url, p.file_name, p.width, p.height
-             FROM person_face pf
-             JOIN face f  ON f.face_id = pf.face_id
-             JOIN photo p ON p.photo_id = f.photo_id
-             JOIN album a ON a.album_id = p.album_id
-            WHERE pf.person_id = ? AND a.scan_state IN ('ready', 'scanning')
-              AND p.unavailable_at IS NULL
-            ORDER BY (f.bbox_l IS NULL), f.det_score DESC, f.face_id
-            LIMIT 1""",
-        (person_id,),
+        f"""SELECT f.face_id, f.det_score, f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b,
+                   p.source_url, p.file_name, p.width, p.height
+              FROM person_face pf
+              JOIN face f  ON f.face_id = pf.face_id
+              JOIN photo p ON p.photo_id = f.photo_id
+              JOIN album a ON a.album_id = p.album_id
+             WHERE pf.person_id IN ({held}) AND a.scan_state IN ('ready', 'scanning')
+               AND p.unavailable_at IS NULL
+             ORDER BY {BEST_FACE_FIRST}
+             LIMIT 1""",
+        group,
     ).fetchone()
-    representative = _representative(candidate, _column(row, "rep_json"))
+    stored = (
+        None
+        if person_id in _cards_on_an_empty_face(conn, event_id, person_id)
+        else identity_merge.group_rep_json(conn, person_id, _column(row, "rep_json"))
+    )
+    representative = _representative(candidate, stored)
 
     return {
         "person_id": person_id,
