@@ -363,6 +363,16 @@ def write_images(
                 "UPDATE photo SET status = ?, unavailable_at = ? WHERE photo_id = ?",
                 (status, gone, photo_id),
             )
+        else:
+            # A photograph that failed once and now scans is available again.
+            # Leaving the old mark in place meant a successful re-scan could
+            # not undo it, and the site answers 410 for a marked photo
+            # forever: a source could be marked gone but never recovered.
+            conn.execute(
+                """UPDATE photo SET status = ?, unavailable_at = NULL
+                    WHERE photo_id = ? AND (status != ? OR unavailable_at IS NOT NULL)""",
+                (status, photo_id, status),
+            )
 
         for item in _bib_items(image.get("bib_numbers")):
             conn.execute(

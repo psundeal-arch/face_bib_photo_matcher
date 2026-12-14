@@ -514,3 +514,84 @@ class TestSetEvent(unittest.TestCase):
 
     def test_asking_for_nothing_changes_nothing(self) -> None:
         self.assertEqual(self.run_cmd(), 1)
+
+
+class TestAPhotoComesBack(unittest.TestCase):
+    """A source can be marked gone; it must also be able to come back.
+
+    The throttle incident marked 177 live photographs unavailable. Re-scanning
+    them filled in their faces but left the mark, and the site answers 410 for
+    a marked photo without ever retrying.
+    """
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "index.db"
+        self.vectors = self.root / "embeddings.f32"
+
+    def ingest(self, status: str, faces: int = 1) -> dict:
+        import index_db
+        from vector_store import VectorStore
+
+        conn = index_db.open_db(self.db)
+        store = VectorStore(self.vectors, dim=4)
+        image = {
+            "source_url": "https://drive.google.com/file/d/abc123/view",
+            "file_name": "a.jpg",
+            "status": status,
+            "width": 100,
+            "height": 80,
+            "media_index": 1,
+            "faces": [
+                {
+                    "face_hash": f"hash{i}",
+                    "det_score": 0.9,
+                    "bbox": [1, 2, 3, 4],
+                    "embedding": [0.5, 0.5, 0.5, 0.5],
+                }
+                for i in range(faces)
+            ],
+            "bib_numbers": [],
+        }
+        if status == "unavailable":
+            image["error"] = "404 for https://www.googleapis.com/drive/v3/files/abc123"
+            image["faces"] = []
+        _, album_id = index_db.ensure_scan_album(
+            conn,
+            event_label="E",
+            key="reports/a.json",
+            album_title="A",
+            album_url="https://drive.google.com/drive/folders/f",
+            provider="drive",
+        )
+        index_db.write_images(conn, store, album_id, [image])
+        conn.commit()
+        row = conn.execute(
+            "SELECT status, unavailable_at FROM photo WHERE source_url = ?",
+            (image["source_url"],),
+        ).fetchone()
+        out = {"status": row["status"], "unavailable_at": row["unavailable_at"],
+               "faces": conn.execute("SELECT COUNT(*) FROM face").fetchone()[0]}
+        conn.close()
+        return out
+
+    def test_a_marked_photo_is_cleared_when_it_scans_again(self) -> None:
+        marked = self.ingest("unavailable")
+        self.assertEqual(marked["status"], "unavailable")
+        self.assertIsNotNone(marked["unavailable_at"])
+
+        recovered = self.ingest("ok")
+        self.assertEqual(recovered["status"], "ok")
+        self.assertIsNone(
+            recovered["unavailable_at"],
+            "a successful re-scan must undo the mark, or the site answers 410 forever",
+        )
+        self.assertEqual(recovered["faces"], 1)
+
+    def test_a_photo_that_is_still_gone_keeps_its_mark(self) -> None:
+        self.ingest("unavailable")
+        again = self.ingest("unavailable")
+        self.assertEqual(again["status"], "unavailable")
+        self.assertIsNotNone(again["unavailable_at"])
