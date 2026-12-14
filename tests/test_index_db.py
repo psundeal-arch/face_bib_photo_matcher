@@ -590,6 +590,44 @@ class TestAPhotoComesBack(unittest.TestCase):
         )
         self.assertEqual(recovered["faces"], 1)
 
+    def test_a_recovered_photo_gets_its_size_back(self) -> None:
+        """Without width and height a face box cannot be a percentage of the frame."""
+        import index_db
+        from vector_store import VectorStore
+
+        conn = index_db.open_db(self.db)
+        store = VectorStore(self.vectors, dim=4)
+        _, album_id = index_db.ensure_scan_album(
+            conn, event_label="E", key="reports/a.json", album_title="A",
+            album_url="https://drive.google.com/drive/folders/f", provider="drive",
+        )
+        url = "https://drive.google.com/file/d/abc123/view"
+        # As written while the source refused us: no size, no name.
+        index_db.write_images(conn, store, album_id, [
+            {"source_url": url, "status": "unavailable", "faces": [], "bib_numbers": [],
+             "media_index": 1},
+        ])
+        conn.commit()
+        row = conn.execute("SELECT width, height FROM photo WHERE source_url = ?", (url,)).fetchone()
+        self.assertEqual((row["width"], row["height"]), (None, None))
+
+        index_db.write_images(conn, store, album_id, [
+            {"source_url": url, "status": "ok", "file_name": "a.jpg", "width": 2400,
+             "height": 1800, "media_index": 1, "bib_numbers": [],
+             "faces": [{"face_hash": "h", "det_score": 0.9, "bbox": [1, 2, 3, 4],
+                        "embedding": [0.5, 0.5, 0.5, 0.5]}]},
+        ])
+        conn.commit()
+        row = conn.execute(
+            "SELECT width, height, file_name, external_id, status FROM photo WHERE source_url = ?",
+            (url,),
+        ).fetchone()
+        self.assertEqual((row["width"], row["height"]), (2400, 1800))
+        self.assertEqual(row["file_name"], "a.jpg")
+        self.assertEqual(row["external_id"], "abc123")
+        self.assertEqual(row["status"], "ok")
+        conn.close()
+
     def test_a_photo_that_is_still_gone_keeps_its_mark(self) -> None:
         self.ingest("unavailable")
         again = self.ingest("unavailable")

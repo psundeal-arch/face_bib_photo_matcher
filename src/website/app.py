@@ -1162,6 +1162,15 @@ def centroid_of(embeddings: List[np.ndarray]) -> Optional[np.ndarray]:
 def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Optional[str], int]:
     bib_number = (request.form.get("bib_number") or "").strip()
     selected_race_for_bib = (request.form.get("race_label") or "").strip()
+    # Say what is actually wrong. Whether a race reads numbers is a question
+    # for the index, and when the index could not be opened that question
+    # answered "yes" by default -- so a search for an album with no numbers
+    # came back asking for a number, which is not a thing the visitor can
+    # provide or understand.
+    try:
+        gallery_connection()
+    except Exception as exc:  # noqa: BLE001
+        return None, f"index unavailable: {exc}", 503
     if not bib_number and race_has_bibs(selected_race_for_bib):
         return None, "bib_number is required", 400
     embedding_threshold_raw = (request.form.get("embedding_threshold") or "").strip()

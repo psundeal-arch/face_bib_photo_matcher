@@ -581,9 +581,30 @@ def build_persons(
 
 
 def _download_bytes(url: str, timeout: int = 60) -> bytes:
+    # A Drive photo is served by our own route, which is a path and not
+    # something urlopen can fetch. Ask Drive directly instead -- otherwise
+    # this raised, the caller swallowed it, and the person got no face.
+    if not url.startswith(("http://", "https://")):
+        from photo_urls import drive_file_id
+
+        file_id = drive_file_id(url) or _drive_id_from_route(url)
+        if file_id:
+            import drive_source
+
+            return drive_source.default_client().download(file_id)
     req = Request(url, headers={"User-Agent": "face-bib-photo-matcher/1.0"})
     with urlopen(req, timeout=timeout) as resp:  # nosec B310
         return bytes(resp.read())
+
+
+def _drive_id_from_route(url: str) -> str:
+    """The file id out of our own /photo?id=... route."""
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        return (parse_qs(urlparse(url).query).get("id") or [""])[0].strip()
+    except Exception:
+        return ""
 
 
 def _store_face_crop(

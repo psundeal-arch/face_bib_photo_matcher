@@ -368,10 +368,28 @@ def write_images(
             # Leaving the old mark in place meant a successful re-scan could
             # not undo it, and the site answers 410 for a marked photo
             # forever: a source could be marked gone but never recovered.
+            #
+            # Its size comes back too. A row written while the photo could not
+            # be fetched has no width or height, and without those a face box
+            # cannot be worked out as a percentage of the frame -- 121 of 197
+            # people in one album had no face on their card because of it.
             conn.execute(
-                """UPDATE photo SET status = ?, unavailable_at = NULL
-                    WHERE photo_id = ? AND (status != ? OR unavailable_at IS NOT NULL)""",
-                (status, photo_id, status),
+                """UPDATE photo
+                      SET status = ?,
+                          unavailable_at = NULL,
+                          width = COALESCE(?, width),
+                          height = COALESCE(?, height),
+                          file_name = COALESCE(?, file_name),
+                          external_id = COALESCE(?, external_id)
+                    WHERE photo_id = ?""",
+                (
+                    status,
+                    image.get("width"),
+                    image.get("height"),
+                    resolve_image_name(image),
+                    image.get("external_id") or drive_file_id(source_url) or None,
+                    photo_id,
+                ),
             )
 
         for item in _bib_items(image.get("bib_numbers")):
