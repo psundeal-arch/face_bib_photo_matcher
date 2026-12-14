@@ -227,7 +227,11 @@
           link.href = "person?" + raceQuery() + "&pid=" + encodeURIComponent(person.pid);
           link.title = person.photo_count + " photos of this person";
           var face = document.createElement("img");
-          face.src = "face-crop?" + raceQuery() + "&pid=" + encodeURIComponent(person.pid);
+          // Google's CDN crops to a face from the URL; for every other host
+          // we crop it ourselves. Asking our own route for a photograph the
+          // CDN handles gets nothing back, which is how these came up empty.
+          face.src = person.face_url ||
+            ("face-crop?" + raceQuery() + "&pid=" + encodeURIComponent(person.pid));
           face.alt = "A person in this photo";
           face.loading = "lazy";
           var count = document.createElement("span");

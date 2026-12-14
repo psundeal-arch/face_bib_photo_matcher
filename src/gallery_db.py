@@ -689,9 +689,15 @@ def photo_detail(
             "person_id": str(r["person_id"]),
             "pid": str(r["person_id"]),
             "photo_count": int(r["photo_count"] or 0),
+            # Where this person's face can be seen. Google's CDN crops to a
+            # face from the URL itself, and for those photographs our own
+            # /face-crop has nothing to serve -- it exists for the hosts that
+            # cannot crop. Saying which one applies is this query's job; the
+            # page cannot tell by looking at a person id.
+            "face_url": _face_url(_column(r, "rep_json")),
         }
         for r in conn.execute(
-            """SELECT DISTINCT pf.person_id, pe.photo_count
+            """SELECT DISTINCT pf.person_id, pe.photo_count, pe.rep_json
                  FROM person_face pf
                  JOIN face f ON f.face_id = pf.face_id
                  JOIN person p ON p.person_id = pf.person_id
@@ -783,6 +789,19 @@ WITH ranked AS (
 )
 SELECT * FROM ranked WHERE rn = 1
 """
+
+
+def _face_url(rep_json: Optional[str]) -> str:
+    """The ready-made crop of this person's face, where there is one."""
+    if not rep_json:
+        return ""
+    try:
+        rep = json.loads(rep_json)
+    except Exception:
+        return ""
+    if not isinstance(rep, dict):
+        return ""
+    return str(rep.get("face_preview_url") or "")
 
 
 def _representative(

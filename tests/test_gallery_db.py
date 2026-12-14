@@ -972,3 +972,63 @@ class TestAHideDoesNotOutliveItsGrouping(unittest.TestCase):
         actions = [r["action"] for r in self.conn.execute(
             "SELECT action FROM identity_edit ORDER BY id")]
         self.assertIn("status:active", actions)
+
+
+class TestTheFaceOfAPersonInAPhotograph(unittest.TestCase):
+    """The viewer shows who is in the picture. Google's CDN crops to a face
+    from the URL itself; for those photographs our own /face-crop has nothing
+    to serve, and the chips came up empty."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.db_path = root / "index.db"
+        store = VectorStore(root / "embeddings.f32")
+        conn = index_db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        self.event_id, album_id = index_db.ensure_scan_album(
+            conn, "Gala", "reports/gala.json")
+        index_db.write_images(conn, store, album_id, [
+            {"source_url": "https://lh3.googleusercontent.com/pw/one",
+             "image_name": "one.jpg", "status": "ok", "width": 2400, "height": 1600,
+             "faces": [{"face_hash": "h1", "det_score": 0.9,
+                        "bbox": {"left": 100, "top": 100, "right": 200, "bottom": 230},
+                        "embedding": [0.2] * 512}]},
+        ])
+        conn.commit()
+        self.photo_id = conn.execute("SELECT photo_id FROM photo").fetchone()[0]
+        face_id = conn.execute("SELECT face_id FROM face").fetchone()[0]
+        conn.execute("INSERT INTO person (person_id, created_at) VALUES ('pone', 'x')")
+        conn.execute(
+            "INSERT INTO person_face (person_id, face_id, source) VALUES ('pone', ?, 'auto')",
+            (face_id,))
+        self.conn = conn
+
+    def with_rep(self, rep):
+        self.conn.execute(
+            """INSERT OR REPLACE INTO person_event
+                 (person_id, event_id, photo_count, face_count, rep_json)
+               VALUES ('pone', ?, 1, 1, ?)""",
+            (self.event_id, json.dumps(rep) if rep is not None else None))
+        self.conn.commit()
+        return gallery_db.connect(self.db_path)
+
+    def test_a_cdn_cropped_face_is_named_so_the_page_can_show_it(self) -> None:
+        gallery = self.with_rep({"face_crop": "abc", "face_preview_url":
+                                 "https://lh3.googleusercontent.com/pw/one=-fcrop64=1,abc"})
+        detail = gallery_db.photo_detail(gallery, self.event_id, self.photo_id)
+        self.assertEqual(len(detail["persons"]), 1)
+        self.assertEqual(detail["persons"][0]["face_url"],
+                         "https://lh3.googleusercontent.com/pw/one=-fcrop64=1,abc")
+
+    def test_without_one_the_page_is_left_to_crop_it_itself(self) -> None:
+        gallery = self.with_rep({"face_box": {"left": "4%"}})
+        detail = gallery_db.photo_detail(gallery, self.event_id, self.photo_id)
+        self.assertEqual(detail["persons"][0]["face_url"], "")
+
+    def test_a_person_with_no_representative_at_all_is_still_listed(self) -> None:
+        gallery = self.with_rep(None)
+        detail = gallery_db.photo_detail(gallery, self.event_id, self.photo_id)
+        self.assertEqual(detail["persons"][0]["pid"], "pone")
+        self.assertEqual(detail["persons"][0]["face_url"], "")
