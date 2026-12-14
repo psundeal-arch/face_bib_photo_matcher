@@ -750,6 +750,61 @@ def build_zip_from_match_items(
     return downloaded_count, failed_items
 
 
+def download_zip_dir() -> Path:
+    """Where a prepared download waits to be fetched.
+
+    Not the system temp directory: on the server that is a tmpfs, so a
+    three-gigabyte zip of somebody's photographs is three gigabytes of the
+    machine's memory, on a machine that runs other people's services too.
+    Beside the photo cache instead, which is on a disk with room.
+    """
+    configured = os.environ.get("DOWNLOAD_ZIP_DIR", "").strip()
+    base = Path(configured).expanduser() if configured else photo_cache.cache_dir().parent / "download_zips"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+ZIP_NAME_PREFIX = "matched_photos_"
+
+
+def sweep_stale_download_zips(now: Optional[float] = None) -> int:
+    """Throw away prepared downloads nobody can fetch any more.
+
+    Which jobs exist is remembered in this process and nowhere else, so a
+    restart forgets every one of them -- and the zips they left behind were
+    then deleted by nothing at all. Six gigabytes of a tmpfs had collected
+    that way, until a download failed with no space left.
+
+    So the sweep works from what is on the disk rather than from what the
+    process remembers, and anything past its life is removed whether a job
+    still knows about it or not.
+    """
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        entries = list(download_zip_dir().glob(f"{ZIP_NAME_PREFIX}*.zip"))
+    except OSError:
+        return 0
+    with _download_jobs_lock:
+        live = {
+            str(job.get("zip_path") or "")
+            for job in _download_jobs.values()
+            if now - float(job.get("updated_at", job.get("created_at", now)))
+            < DOWNLOAD_JOB_TTL_SECONDS
+        }
+    for entry in entries:
+        if str(entry) in live:
+            continue
+        try:
+            if now - entry.stat().st_mtime < DOWNLOAD_JOB_TTL_SECONDS:
+                continue
+            entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def cleanup_download_jobs() -> None:
     now = time.time()
     to_remove: List[str] = []
@@ -767,6 +822,7 @@ def cleanup_download_jobs() -> None:
             to_remove.append(job_id)
         for job_id in to_remove:
             _download_jobs.pop(job_id, None)
+    sweep_stale_download_zips(now)
 
 
 def run_download_zip_job(job_id: str, match_items: List[Dict[str, Any]], zip_path: Path) -> None:
@@ -830,7 +886,7 @@ def run_download_zip_job(job_id: str, match_items: List[Dict[str, Any]], zip_pat
 def create_download_zip_job(match_items: List[Dict[str, Any]]) -> str:
     cleanup_download_jobs()
     job_id = uuid.uuid4().hex
-    zip_path = Path(tempfile.gettempdir()) / f"matched_photos_{job_id}.zip"
+    zip_path = download_zip_dir() / f"{ZIP_NAME_PREFIX}{job_id}.zip"
     now = time.time()
     with _download_jobs_lock:
         _download_jobs[job_id] = {
@@ -1584,6 +1640,16 @@ def main() -> int:
     args = parse_args()
     app.run(host=args.host, port=args.port, debug=args.debug)
     return 0
+
+
+# A restart is exactly when the zips of the process before this one became
+# unreachable, so it is exactly when they should go.
+try:
+    _swept = sweep_stale_download_zips()
+    if _swept:
+        print(f"cleared {_swept} prepared downloads nobody can fetch any more")
+except Exception:  # noqa: BLE001 - never let housekeeping stop the site starting
+    pass
 
 
 if __name__ == "__main__":
