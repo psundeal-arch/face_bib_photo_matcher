@@ -365,3 +365,27 @@ class TestThrottleIsNotAMissingFile(unittest.TestCase):
             scan_url_list._is_throttled_result({"status": "unavailable", "error": "404"})
         )
         self.assertFalse(scan_url_list._is_throttled_result({"status": "ok"}))
+
+
+class TestCredentialsWin(unittest.TestCase):
+    """A real credential and an API key are two different quotas."""
+
+    def test_an_api_key_is_not_sent_alongside_a_credential(self):
+        ds.set_default_client(None)
+        self.addCleanup(ds.set_default_client, None)
+        config = {"api_key": "a-key", "service_account_file": "/does/not/matter"}
+        with patch.object(ds, "drive_config", return_value=config), patch.object(
+            ds, "load_credentials", return_value=object()
+        ):
+            client = ds.default_client()
+        self.assertEqual(client.api_key, "", "the credential should speak for us")
+
+    def test_the_api_key_is_still_used_when_there_is_no_credential(self):
+        ds.set_default_client(None)
+        self.addCleanup(ds.set_default_client, None)
+        config = {"api_key": "a-key"}
+        with patch.object(ds, "drive_config", return_value=config), patch.object(
+            ds, "load_credentials", return_value=None
+        ):
+            client = ds.default_client()
+        self.assertEqual(client.api_key, "a-key")

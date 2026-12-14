@@ -27,3 +27,7 @@ backups/
 
 # Our own copies of source photos (see src/photo_cache.py).
 photo_cache/
+
+# Drive credentials live outside the repo; this is a reminder, not a path here.
+*service_account*.json
+*.credentials.json

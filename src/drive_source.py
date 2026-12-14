@@ -443,8 +443,13 @@ def default_client() -> DriveClient:
     global _DEFAULT_CLIENT
     if _DEFAULT_CLIENT is None:
         config = drive_config()
+        credentials = load_credentials(config)
+        # With a real credential the request is attributed to an account and
+        # gets that account's quota. Sending an API key alongside it only
+        # makes it ambiguous which of the two Google is counting against.
         _DEFAULT_CLIENT = DriveClient(
-            load_credentials(config), api_key=api_key_from(config)
+            credentials,
+            api_key="" if credentials is not None else api_key_from(config),
         )
     return _DEFAULT_CLIENT
 
