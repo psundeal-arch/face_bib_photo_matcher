@@ -180,3 +180,39 @@ class TestWhereAGooglePhotosVideoPlays(unittest.TestCase):
             "https://drive.google.com/file/d/1oasknRkTJq4GW_aXLk5gawhV0fATMeWl/view"
         )
         self.assertIn("/preview", player)
+
+
+class TestAnAlbumThatAnswersWithNothing(unittest.TestCase):
+    """Three albums on this site answer with no items at all. Their photos
+    are gone from Google too -- none of the URLs we hold still serve. That
+    is worth saying out loud, and worth not writing over a good list."""
+
+    def setUp(self) -> None:
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.out = os.path.join(self.dir, "album.urls.json")
+        self.empty = [["id0", [None]], None]
+        self._real = api.enumerate_album
+        api.enumerate_album = lambda url, pages=400, progress=None: ("Gone", self.empty)
+
+    def tearDown(self) -> None:
+        api.enumerate_album = self._real
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_it_refuses_to_replace_a_list_that_had_urls_in_it(self) -> None:
+        with open(self.out, "w", encoding="utf-8") as handle:
+            json.dump({"urls": ["https://lh3/pw/one", "https://lh3/pw/two"]}, handle)
+        self.assertEqual(api.main([SHARE, self.out]), 3)
+        with open(self.out, encoding="utf-8") as handle:
+            self.assertEqual(len(json.load(handle)["urls"]), 2)
+
+    def test_it_writes_the_empty_list_when_told_to(self) -> None:
+        with open(self.out, "w", encoding="utf-8") as handle:
+            json.dump({"urls": ["https://lh3/pw/one"]}, handle)
+        self.assertEqual(api.main([SHARE, self.out, "--allow-empty"]), 0)
+        with open(self.out, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["urls"], [])
+
+    def test_a_first_run_may_write_an_empty_list(self) -> None:
+        self.assertEqual(api.main([SHARE, self.out]), 0)

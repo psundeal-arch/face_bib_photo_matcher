@@ -229,12 +229,27 @@ def enumerate_album(
     )
 
 
+def _urls_in(path: str) -> int:
+    """How many urls a list already holds, 0 if there is no list yet."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            held = json.load(handle)
+    except (OSError, ValueError):
+        return 0
+    return len(held.get("urls") or []) + len(held.get("videos") or [])
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("album_url", help="the shared-album URL, key and all")
     ap.add_argument("out", help="output <name>.urls.json")
     ap.add_argument("--max-pages", type=int, default=400)
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="write an empty list over a list that had urls in it",
+    )
     args = ap.parse_args(argv)
 
     def say(page: int, got: int, total: int) -> None:
@@ -248,6 +263,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     payload = url_list_payload(title, args.album_url, items)
+
+    # An album that answers with nothing is usually an album that has been
+    # unshared or emptied, not one that is genuinely empty -- and writing []
+    # over a good list would throw away the only record of what it held.
+    held = _urls_in(args.out)
+    if not payload["urls"] and not payload["videos"]:
+        print(
+            f"{args.album_url} lists nothing. The album is unshared, emptied, "
+            "or asking the wrong way.",
+            file=sys.stderr,
+        )
+        if held and not args.allow_empty:
+            print(
+                f"refusing to replace {held} urls in {args.out} with an empty "
+                "list; pass --allow-empty if the album really is empty now",
+                file=sys.stderr,
+            )
+            return 3
+
     with open(args.out, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
     print(
