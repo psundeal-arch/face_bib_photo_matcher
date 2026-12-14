@@ -3,14 +3,15 @@
 There were three before, and they disagreed in ways that showed up as bad
 results rather than errors:
 
-- `cv2.imread` applies the EXIF orientation tag; `cv2.imdecode` does not. The
-  website decodes uploads with imdecode, so a selfie held upright by an iPhone
-  arrived at the detector on its side.
 - HEIC only decoded in the scanner, and only from a file whose name ended in
   .heic, with no orientation handling. Phone photos out of Google Drive are
   routinely HEIC.
 - Nothing capped the pixel count, so a decompression bomb -- or just a 100 MP
   panorama -- was decoded in full.
+- The orientation tag was applied by one path and not the other, depending on
+  the OpenCV version in use. Reading it ourselves means it no longer depends
+  on which OpenCV is installed. (Measured on OpenCV 5.0.0: imdecode does apply
+  it, so on this version the two agree.)
 
 Drive has no server-side resizing, so downsampling also has to happen here:
 `max_long_edge` is applied right after decode, before anything sees the array.

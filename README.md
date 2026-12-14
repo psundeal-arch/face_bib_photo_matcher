@@ -211,6 +211,45 @@ Each JSON contains:
 - `images`: per-image face and bib OCR results
   - each face now includes `embedding` (InsightFace vector) so cross-photo person matching can run from report JSON alone
 
+## Measuring the matching
+
+```bash
+python src/eval_match.py --event "Redmond Harvest Half 2026" --out eval/before.json
+# change something
+python src/eval_match.py --event "Redmond Harvest Half 2026" --out eval/after.json
+```
+
+The answer key is the numbers already in the database: two faces wearing the
+same number are the same runner. No one has to label anything, and the set
+can be rebuilt whenever the index changes.
+
+Read the scores as a comparison, never as a grade:
+
+- **Only within one event, with the same settings on both sides.** Boston
+  scores P@20 0.44 against its own numbers and 0.60 once the key is filtered
+  to numbers read often and confidently (`--min-support 5 --min-confidence
+  0.8`), because most of that gap was noise in the key. The same filter
+  leaves 555 usable numbers in Boston and 7 in Redmond -- confidence means
+  different things in albums scanned in different eras.
+- **An event that reads no numbers is refused, not scored.** A picnic has no
+  free ground truth; judging it means looking at crops, carefully.
+- **Precision is a lower bound.** A number read can be wrong, and a runner
+  whose number was never read counts as neither right nor wrong.
+
+Baseline at the time of writing, 150 queries each, threshold 1.0:
+
+| Event | P@20 | Recall | Right at rank 1 | Never found |
+| --- | --- | --- | --- | --- |
+| Redmond Harvest Half 2026 | 0.62 | 0.66 | 71% | 20% |
+| 2026 SU Mother's Day 5k | 0.71 | 0.74 | 79% | 13% |
+| 2026 8hr Relay | 0.73 | 0.43 | 77% | 12% |
+| 2026 Boston Marathon | 0.44 | 0.44 | 44% | 45% |
+
+Raising the query threshold from 0.8 to 1.2 on Redmond buys recall 0.50 ->
+0.73 and costs precision 0.653 -> 0.638; on Boston the same move collapses
+precision to 0.17 for almost no recall. Thresholds are per event, and this
+is how to pick one.
+
 ## Google Drive Source
 
 Scripts: `src/drive_source.py`, decoding in `src/image_io.py`
@@ -236,10 +275,15 @@ their names instead of being called after an opaque id.
 ### Credentials
 
 They live outside the repo, in `~/.config/face_bib/`, mode 600, and
-`config.yaml`'s `drive:` section points at them. Two ways, in order of
-preference:
+`config.yaml`'s `drive:` section points at them. Three ways, simplest first:
 
-1. **Service account key** (`drive.service_account_file`). No interactive
+1. **An API key**, for a folder shared with *anyone with the link*. No
+   account, no token, nothing to refresh: Drive answers `files.list` and
+   `files.get?alt=media` for a public folder with `key=` alone. Restrict the
+   key to the Drive API when you create it. `config.yaml` is committed, so the
+   key goes in the `DRIVE_API_KEY` environment variable or in the file
+   `drive.api_key_file` points at — not inline.
+2. **Service account key** (`drive.service_account_file`). No interactive
    consent, which is the point — the server has no way to give any. Create the
    key in Google Cloud, then either share the photo folder with the service
    account's own address (works for a personal Google account), or, in a
@@ -248,10 +292,11 @@ preference:
    With that **domain-wide delegation** the service account sees everything
    that user sees and no folder needs sharing at all. This box has no GCP
    metadata service, so the key file is what signs the token.
-2. **A saved user token** (`drive.oauth_token_file`, an `authorized_user`
+3. **A saved user token** (`drive.oauth_token_file`, an `authorized_user`
    JSON). The fallback when there is no service account to use.
 
-Only `drive.readonly` is requested.
+Only `drive.readonly` is requested. A private folder needs option 2 or 3; an
+API key can only read what is already public.
 
 ### Why the server serves the images
 
@@ -276,11 +321,14 @@ which from a DSLR is 24 megapixels. Every image now enters through
 long side at 2400 before anything looks at the array. Running whole-frame OCR
 over full-size originals is what once took a scan to 13 GB and an OOM kill.
 
-That decoder replaced three different paths that disagreed: `cv2.imread`
-applies the orientation tag, `cv2.imdecode` does not — and the website decoded
-uploads with `imdecode`, so an upright phone selfie reached the detector on its
-side. On the fixture image both decoders produce the same 23 faces with the
-same hashes, so existing scans are unaffected.
+That decoder replaced three different paths that disagreed. The one that
+matters in practice is HEIC: a real `.heic` in the test folder decodes to 7
+faces here, while `cv2.imdecode` returns nothing at all for it. Orientation is
+read here rather than left to OpenCV, whose handling of the tag has varied by
+version — on the 5.0.0 installed here `imdecode` does apply it, so this part
+costs nothing and stops depending on that. On the fixture image both decoders
+produce the same 23 faces with the same hashes, so existing scans are
+unaffected.
 
 ### When a file disappears
 
@@ -405,6 +453,83 @@ only 100 at 60px.
 Crop each member at the **bbox stored in the report**. Re-detecting and taking the
 highest-scoring face shows a bystander in group photos, which makes clean clusters look
 blended — that mistake produced two wrong conclusions before it was caught.
+
+## Federated search (prototype)
+
+Scripts: `src/federated_search.py`, `src/federation.py`, `src/local_backend.py`, `src/findme_backend.py`
+
+This project is one face-recognition system holding some events. Others exist,
+each with its own events, model and matching rule. A *backend* is one such
+system; a federated search asks every backend about the events it holds and
+returns the answers grouped by event. Scores are never compared across
+backends -- ours is an L2 distance, FindMe's a T-normalised fusion -- so each
+system decides what matches by its own rule and reports `confident` or
+`possible`.
+
+Backends are listed in `config.yaml` under `federation.backends`:
+
+| kind | what it is | selfie leaves this machine |
+| --- | --- | --- |
+| `local` | this project's `index.db`, through the same `gallery_db.match_in_event` the website uses | no |
+| `findme` | a deployment of [admin-mmr/event-photo-database](https://github.com/admin-mmr/event-photo-database) | yes, needs `--consent` |
+
+```bash
+python src/federated_search.py backends          # what is configured, and whether it answers
+python src/federated_search.py events            # every event, per backend, with what it can be searched by
+
+python src/federated_search.py search me.jpg --event "NYC Marathon" --name "Your Name" --consent
+python src/federated_search.py search me.jpg --bib 1234 --all-events --name "Your Name" --consent \
+    --download found/ --json found/results.json
+```
+
+A search names its events (`--event`, repeatable: an id, `backend:id`, or part
+of a name) or says `--all-events`. `--possible` adds each backend's near-misses.
+One backend failing, or one event, does not cost the others their results.
+
+### FindMe
+
+FindMe has no key a server can search with: every call needs the ID token of a
+user signed in to *that* deployment. This backend therefore acts as one person
+-- whoever owns the refresh token below -- and FindMe records the consent, each
+search and the selfie under that account. **That makes this a single-user
+prototype.** Searching other people's selfies through it would file their
+biometrics under your name; opening it to others needs each user's own sign-in
+(FindMe's admins must authorize this site's domain) or a partner-level key from
+its maintainers.
+
+Credentials stay outside the repo:
+
+```bash
+mkdir -p ~/.config/face_bib && chmod 700 ~/.config/face_bib
+# ~/.config/face_bib/findme.json: {"api_key": "...", "refresh_token": "..."}
+chmod 600 ~/.config/face_bib/findme.json
+```
+
+Both values are in the browser where you are signed in to the FindMe site, in
+the Firebase web SDK's usual place: DevTools -> Application -> IndexedDB ->
+`firebaseLocalStorageDb` -> the `firebase:authUser:...` entry -> `apiKey` and
+`stsTokenManager.refreshToken`. The refresh token is as good as the account's
+password for that service: the file is refused if other users can read it, and
+the token is only ever sent to Google's sign-in endpoint.
+
+What a FindMe search does:
+
+- The selfie is uploaded once, with the first event; FindMe stores it, and the
+  remaining events reuse it by id. Several selfies are sent together every
+  time instead, because FindMe stores only the first.
+- When the search ends the stored selfie is deleted, unless `--keep-reference`.
+  Only an upload this run can show it created is deleted; anything already
+  under My Data there is left alone.
+- Photo links in the results are signed and expire. `--download` saves each
+  event's photos as soon as that event answers.
+- FindMe allows 20 searches a minute per account. Events are searched one after
+  another, a short limit is waited out once, and a long one ends that backend
+  with the remaining events reported as skipped.
+- There is no bib search there. `--bib` applies to backends that read numbers.
+
+The backend is unit-tested against a stand-in for FindMe's API
+(`tests/test_findme_backend.py`); see `FINDME_RESEARCH.md` for what was observed
+on the live deployment.
 
 ## Scan Config Benchmark
 
