@@ -85,6 +85,8 @@ def open_db(db_path: Path) -> sqlite3.Connection:
 LATER_COLUMNS = (
     ("photo", "external_id", "TEXT"),
     ("photo", "unavailable_at", "TEXT"),
+    ("photo", "kind", "TEXT NOT NULL DEFAULT 'image'"),
+    ("photo", "duration_ms", "INTEGER"),
     ("album", "unavailable_at", "TEXT"),
     ("person_event", "bib_support", "INTEGER"),
     ("person_event", "rep_json", "TEXT"),

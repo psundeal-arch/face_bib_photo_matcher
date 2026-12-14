@@ -70,6 +70,22 @@ def photo_preview_url(source_url: str) -> str:
     return source_url
 
 
+def photo_thumb_url(source_url: str) -> str:
+    """A square-ish tile for the event grid.
+
+    The grid crops every tile to a square anyway, so asking the source for a
+    square costs the least bytes of all: a Google Photos tile at `=w400-h400-c`
+    is a few tens of KB where the preview is several hundred.
+    """
+    if is_google_drive(source_url):
+        return f"{PHOTO_ROUTE}?id={drive_file_id(source_url)}&size=thumb"
+    if is_runsignup_photo(source_url):
+        return source_url.replace("/large_v3/", "/thumbs_v3/")
+    if is_google_photo(source_url):
+        return f"{source_url}=w400-h400-c"
+    return source_url
+
+
 def photo_download_url(source_url: str) -> str:
     """The best full-resolution image for download."""
     if is_google_drive(source_url):

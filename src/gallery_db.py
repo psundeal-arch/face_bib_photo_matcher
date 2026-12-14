@@ -24,6 +24,13 @@ import numpy as np
 
 _LOCAL = threading.local()
 
+# An album the site may show. A scan writes its photographs as it goes, so a
+# half-scanned album holds fewer photographs than it will -- not wrong ones --
+# and waiting for 'ready' meant a 2,081-photo album was invisible for the hours
+# it took. The pages that show one say it is still being scanned; nothing here
+# pretends it is finished.
+VISIBLE_SCAN_STATES = ("ready", "scanning")
+
 # A cap on how many faces one query may pull back, so a blurred selfie that
 # sits near thousands of faces costs a fixed amount of work.
 MATCH_LIMIT = 20000
@@ -97,7 +104,7 @@ def album_row_blocks(conn: sqlite3.Connection, event_id: int) -> Optional[List[T
     blocks: List[Tuple[int, int]] = []
     for row in conn.execute(
         """SELECT emb_row_start, emb_row_end FROM album
-            WHERE event_id = ? AND scan_state = 'ready'""",
+            WHERE event_id = ? AND scan_state IN ('ready', 'scanning')""",
         (event_id,),
     ):
         start, end = row["emb_row_start"], row["emb_row_end"]
@@ -163,7 +170,7 @@ def _faces_of_photos(
                   JOIN photo p ON p.photo_id = f.photo_id
                   JOIN album a ON a.album_id = p.album_id
                  WHERE f.photo_id IN ({placeholders})
-                   AND a.scan_state = 'ready' AND p.unavailable_at IS NULL
+                   AND a.scan_state IN ('ready', 'scanning') AND p.unavailable_at IS NULL
                  ORDER BY f.face_id""",
             chunk,
         ):
@@ -180,7 +187,7 @@ def _photo_context(conn: sqlite3.Connection, photo_id: int) -> Optional[sqlite3.
                   a.source_url AS album_url, a.report_file
              FROM photo p
              JOIN album a ON a.album_id = p.album_id
-            WHERE p.photo_id = ? AND a.scan_state = 'ready'
+            WHERE p.photo_id = ? AND a.scan_state IN ('ready', 'scanning')
               AND p.unavailable_at IS NULL""",
         (photo_id,),
     ).fetchone()
@@ -201,7 +208,7 @@ def _face_context(conn: sqlite3.Connection, face_ids: Iterable[int]) -> Dict[int
                   JOIN photo p ON p.photo_id = f.photo_id
                   JOIN album a ON a.album_id = p.album_id
                  WHERE f.face_id IN ({placeholders})
-                   AND a.scan_state = 'ready' AND p.unavailable_at IS NULL""",
+                   AND a.scan_state IN ('ready', 'scanning') AND p.unavailable_at IS NULL""",
             chunk,
         ):
             out[int(row["face_id"])] = row
@@ -238,7 +245,7 @@ def photos_with_bib(
                       a.title AS album_title, a.source_url AS album_url, a.report_file
                  FROM photo p
                  JOIN album a ON a.album_id = p.album_id
-                WHERE a.event_id = ? AND a.scan_state = 'ready'
+                WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning')
                   AND p.unavailable_at IS NULL
                   AND (EXISTS (SELECT 1 FROM photo_bib b
                                 WHERE b.photo_id = p.photo_id AND b.number = ?)
@@ -282,7 +289,7 @@ def match_in_event(
             f"""SELECT f.face_id FROM face f
                   JOIN photo p ON p.photo_id = f.photo_id
                   JOIN album a ON a.album_id = p.album_id
-                 WHERE a.event_id = ? AND a.scan_state = 'ready'
+                 WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning')
                    AND p.unavailable_at IS NULL
                    AND f.face_hash IN ({placeholders})""",
             (event_id, *query_face_hashes),
@@ -425,6 +432,211 @@ def photo_by_external_id(
 
 
 # --------------------------------------------------------------------------
+# the event gallery
+
+
+# Photos are listed in the order they were discovered: album by album, and
+# inside an album in the order the source listed them. `photo_id` already is
+# that order, because a row is inserted once and updated in place on a
+# re-scan, so a keyset on it needs no second sort column and no OFFSET --
+# which matters when one event holds 27,043 photos.
+_EVENT_PHOTOS_SQL = """
+SELECT p.photo_id, p.source_url, p.file_name, p.width, p.height,
+       p.media_index, p.taken_at, p.kind, p.duration_ms,
+       a.title AS album_title, a.source_url AS album_url,
+       (SELECT COUNT(*) FROM face f WHERE f.photo_id = p.photo_id) AS face_count
+  FROM photo p
+  JOIN album a ON a.album_id = p.album_id
+ WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning') AND p.unavailable_at IS NULL
+   AND p.photo_id > ?
+ ORDER BY p.photo_id
+ LIMIT ?
+"""
+
+# The same, for a database the migration has not reached yet: a read-only
+# site keeps serving rather than failing the page over a missing column.
+_EVENT_PHOTOS_SQL_NO_KIND = _EVENT_PHOTOS_SQL.replace(
+    "p.kind, p.duration_ms,", "NULL AS kind, NULL AS duration_ms,"
+)
+
+
+_ONE_PHOTO_SQL = """
+SELECT p.photo_id, p.source_url, p.file_name, p.width, p.height,
+       p.media_index, p.taken_at, p.kind, p.duration_ms,
+       a.title AS album_title, a.source_url AS album_url,
+       (SELECT COUNT(*) FROM face f WHERE f.photo_id = p.photo_id) AS face_count
+  FROM photo p
+  JOIN album a ON a.album_id = p.album_id
+ WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning') AND p.unavailable_at IS NULL
+   AND p.photo_id = ?
+"""
+
+_ONE_PHOTO_SQL_NO_KIND = _ONE_PHOTO_SQL.replace(
+    "p.kind, p.duration_ms,", "NULL AS kind, NULL AS duration_ms,"
+)
+
+
+def albums_being_scanned(conn: sqlite3.Connection, event_id: int) -> int:
+    """How many of this event's albums are still being written."""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM album WHERE event_id = ? AND scan_state = 'scanning'",
+            (event_id,),
+        ).fetchone()[0]
+    )
+
+
+def event_photo_count(conn: sqlite3.Connection, event_id: int) -> int:
+    """How many photos of this event the site can show."""
+    return int(
+        conn.execute(
+            """SELECT COUNT(*) FROM photo p
+                 JOIN album a ON a.album_id = p.album_id
+                WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning')
+                  AND p.unavailable_at IS NULL""",
+            (event_id,),
+        ).fetchone()[0]
+    )
+
+
+_IMAGE_SUFFIXES = (
+    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".gif", ".bmp",
+)
+
+
+def display_label(file_name: Any, media_index: Any) -> str:
+    """What to call a photograph on screen.
+
+    A Google Photos album hands out no file names: the only name a photo has
+    is the opaque id in its URL, and "AP1GczOXS7C8aJsVJWmbVbxcIxnQ..." as a
+    tile's label is worse than useless -- it is what a screen reader reads out
+    and what the alt text says when an image fails to load.
+    """
+    name = str(file_name or "").rsplit("/", 1)[-1].strip()
+    if name.lower().endswith(_IMAGE_SUFFIXES):
+        return name
+    try:
+        index = int(media_index)
+    except (TypeError, ValueError):
+        index = 0
+    return f"Photo {index}" if index else "Photo"
+
+
+def _media_record(row: sqlite3.Row) -> Dict[str, Any]:
+    """One tile, with every URL the grid and the viewer need."""
+    from photo_urls import photo_download_url, photo_preview_url, photo_thumb_url
+
+    source_url = str(row["source_url"] or "")
+    kind = str(_column(row, "kind") or "image")
+    duration = _column(row, "duration_ms")
+    return {
+        "photo_id": int(row["photo_id"]),
+        "kind": kind,
+        "duration_ms": int(duration) if duration else None,
+        "image_name": row["file_name"],
+        "label": display_label(row["file_name"], row["media_index"]),
+        "source_url": source_url,
+        "thumb_url": photo_thumb_url(source_url),
+        "preview_url": photo_preview_url(source_url),
+        "download_url": photo_download_url(source_url),
+        "album_title": row["album_title"],
+        "album_url": row["album_url"],
+        "face_count": int(row["face_count"] or 0),
+        "width": row["width"],
+        "height": row["height"],
+    }
+
+
+def photos_for_event(
+    conn: sqlite3.Connection, event_id: int, after: int = 0, limit: int = 120
+) -> List[Dict[str, Any]]:
+    """One page of an event's photos, in discovery order.
+
+    `after` is the last `photo_id` of the previous page, so paging costs the
+    same whether it is the first page or the two-hundredth.
+    """
+    limit = max(1, min(int(limit), 500))
+    try:
+        rows = conn.execute(_EVENT_PHOTOS_SQL, (event_id, int(after or 0), limit))
+    except sqlite3.OperationalError:
+        rows = conn.execute(_EVENT_PHOTOS_SQL_NO_KIND, (event_id, int(after or 0), limit))
+    return [_media_record(row) for row in rows]
+
+
+def photo_detail(
+    conn: sqlite3.Connection, event_id: int, photo_id: int
+) -> Optional[Dict[str, Any]]:
+    """One photo, with who is in it and what numbers were read.
+
+    This is what the site has that a pure search front end does not: the
+    photograph knows which people it holds, so the viewer can link to them.
+    """
+    photo_id = int(photo_id)
+    try:
+        row = conn.execute(_ONE_PHOTO_SQL, (event_id, photo_id)).fetchone()
+    except sqlite3.OperationalError:
+        row = conn.execute(_ONE_PHOTO_SQL_NO_KIND, (event_id, photo_id)).fetchone()
+    if row is None:
+        return None
+
+    record = _media_record(row)
+    record["persons"] = [
+        {
+            "person_id": str(r["person_id"]),
+            "pid": str(r["person_id"]),
+            "photo_count": int(r["photo_count"] or 0),
+        }
+        for r in conn.execute(
+            """SELECT DISTINCT pf.person_id, pe.photo_count
+                 FROM person_face pf
+                 JOIN face f ON f.face_id = pf.face_id
+                 JOIN person p ON p.person_id = pf.person_id
+                 LEFT JOIN person_event pe
+                        ON pe.person_id = pf.person_id AND pe.event_id = ?
+                WHERE f.photo_id = ? AND p.status = 'active'
+                ORDER BY pe.photo_count DESC""",
+            (event_id, photo_id),
+        )
+    ]
+    record["bibs"] = (
+        [
+            str(r["number"])
+            for r in conn.execute(
+                """SELECT number FROM photo_bib WHERE photo_id = ?
+                   UNION
+                   SELECT fb.number FROM face_bib fb
+                     JOIN face f ON f.face_id = fb.face_id
+                    WHERE f.photo_id = ?
+                   ORDER BY number""",
+                (photo_id, photo_id),
+            )
+        ]
+        if event_has_bibs(conn, event_id)
+        else []
+    )
+
+    neighbours = conn.execute(
+        """SELECT (SELECT MAX(p2.photo_id) FROM photo p2
+                     JOIN album a2 ON a2.album_id = p2.album_id
+                    WHERE a2.event_id = :event AND a2.scan_state IN ('ready', 'scanning')
+                      AND p2.unavailable_at IS NULL AND p2.photo_id < :photo) AS prev_id,
+                  (SELECT MIN(p2.photo_id) FROM photo p2
+                     JOIN album a2 ON a2.album_id = p2.album_id
+                    WHERE a2.event_id = :event AND a2.scan_state IN ('ready', 'scanning')
+                      AND p2.unavailable_at IS NULL AND p2.photo_id > :photo) AS next_id,
+                  (SELECT COUNT(*) FROM photo p2
+                     JOIN album a2 ON a2.album_id = p2.album_id
+                    WHERE a2.event_id = :event AND a2.scan_state IN ('ready', 'scanning')
+                      AND p2.unavailable_at IS NULL AND p2.photo_id <= :photo) AS position""",
+        {"event": event_id, "photo": photo_id},
+    ).fetchone()
+    record["prev_id"] = neighbours["prev_id"]
+    record["next_id"] = neighbours["next_id"]
+    record["position"] = int(neighbours["position"] or 0)
+    return record
+
+
+# --------------------------------------------------------------------------
 # people
 
 
@@ -463,7 +675,7 @@ WITH ranked AS (
     JOIN face f  ON f.face_id = pf.face_id
     JOIN photo p ON p.photo_id = f.photo_id
     JOIN album a ON a.album_id = p.album_id
-   WHERE a.event_id = ? AND a.scan_state = 'ready' AND p.unavailable_at IS NULL
+   WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning') AND p.unavailable_at IS NULL
 )
 SELECT * FROM ranked WHERE rn = 1
 """
@@ -602,7 +814,7 @@ def person_detail(
                  JOIN face f  ON f.face_id = pf.face_id
                  JOIN photo p ON p.photo_id = f.photo_id
                  JOIN album a ON a.album_id = p.album_id
-                WHERE pf.person_id = ? AND a.scan_state = 'ready'
+                WHERE pf.person_id = ? AND a.scan_state IN ('ready', 'scanning')
                   AND p.unavailable_at IS NULL
                 ORDER BY p.file_name""",
             (person_id,),
@@ -616,7 +828,7 @@ def person_detail(
              JOIN face f  ON f.face_id = pf.face_id
              JOIN photo p ON p.photo_id = f.photo_id
              JOIN album a ON a.album_id = p.album_id
-            WHERE pf.person_id = ? AND a.scan_state = 'ready'
+            WHERE pf.person_id = ? AND a.scan_state IN ('ready', 'scanning')
               AND p.unavailable_at IS NULL
             ORDER BY (f.bbox_l IS NULL), f.det_score DESC, f.face_id
             LIMIT 1""",

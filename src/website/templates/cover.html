@@ -9,7 +9,7 @@
   <body class="cover-page">
     <main class="container cover-container">
       <h1>Race Cover Page</h1>
-      <p class="lead">Select a race card to enter the matcher input page.</p>
+      <p class="lead">Pick a race to browse its photographs.</p>
 
       <section class="card">
         <section class="race-cover-grid">
@@ -17,7 +17,7 @@
           <article class="race-cover-card">
             <a
               class="race-cover-link"
-              href="input?race_label={{ race.label | urlencode }}"
+              href="event?race_label={{ race.label | urlencode }}"
               aria-label="Choose {{ race.label }}"
             >
               {% if race.cover_image_url %}
@@ -26,6 +26,9 @@
               <div class="race-cover-placeholder">No cover image</div>
               {% endif %}
               <div class="race-cover-title">{{ race.label }}</div>
+            {% if race.photo_count %}
+            <div class="race-cover-meta">{{ race.photo_count }} photos</div>
+            {% endif %}
             </a>
             {% if race.person_count and race.person_count > 0 %}
             <a class="race-cover-people-link" href="persons?race_label={{ race.label | urlencode }}">

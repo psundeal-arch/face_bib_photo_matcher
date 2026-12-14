@@ -29,6 +29,17 @@ import numpy as np
 PREVIEW_LONG_EDGE = 1600
 PREVIEW_JPEG_QUALITY = 85
 
+# A gallery tile is ~150 CSS px, so 400 stays sharp at 2x DPR. Serving the
+# preview there instead would be 330 KB a tile: a screen of a hundred tiles
+# is 33 MB, which is the whole point of having a second size.
+THUMB_LONG_EDGE = 400
+THUMB_JPEG_QUALITY = 80
+
+SIZES = {
+    "thumb": (THUMB_LONG_EDGE, THUMB_JPEG_QUALITY),
+    "preview": (PREVIEW_LONG_EDGE, PREVIEW_JPEG_QUALITY),
+}
+
 
 def cache_dir() -> Path:
     """Where the copies live. Beside the index unless told otherwise."""
@@ -43,23 +54,27 @@ def path_for(external_id: str, size: str) -> Path:
     return cache_dir() / f"{key}.jpg"
 
 
-def encode_preview(image: "np.ndarray") -> Optional[bytes]:
-    """A gallery-sized JPEG of an already decoded photograph."""
+def encode(image: "np.ndarray", size: str = "preview") -> Optional[bytes]:
+    """A JPEG of an already decoded photograph, at one of our stored sizes."""
     if image is None or getattr(image, "size", 0) == 0:
         return None
+    long_edge, quality = SIZES.get(size, SIZES["preview"])
     height, width = image.shape[:2]
     longest = max(height, width)
-    if longest > PREVIEW_LONG_EDGE:
-        scale = PREVIEW_LONG_EDGE / float(longest)
+    if longest > long_edge:
+        scale = long_edge / float(longest)
         image = cv2.resize(
             image,
             (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
             interpolation=cv2.INTER_AREA,
         )
-    ok, encoded = cv2.imencode(
-        ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), PREVIEW_JPEG_QUALITY]
-    )
+    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     return encoded.tobytes() if ok else None
+
+
+def encode_preview(image: "np.ndarray") -> Optional[bytes]:
+    """A gallery-sized JPEG of an already decoded photograph."""
+    return encode(image, "preview")
 
 
 def write(external_id: str, size: str, payload: bytes) -> Path:
@@ -72,20 +87,27 @@ def write(external_id: str, size: str, payload: bytes) -> Path:
     return target
 
 
-def store_preview(external_id: str, image: "np.ndarray") -> bool:
-    """Keep this photograph's preview while we have its pixels.
+def store(external_id: str, image: "np.ndarray", size: str = "preview") -> bool:
+    """Keep one size of this photograph while we have its pixels.
 
     Called from the scan, where failing to cache must never fail the scan.
     """
     if not external_id:
         return False
     try:
-        if path_for(external_id, "preview").exists():
+        if path_for(external_id, size).exists():
             return False
-        payload = encode_preview(image)
+        payload = encode(image, size)
         if not payload:
             return False
-        write(external_id, "preview", payload)
+        write(external_id, size, payload)
         return True
     except Exception:
         return False
+
+
+def store_preview(external_id: str, image: "np.ndarray") -> bool:
+    """Keep this photograph's preview and its gallery tile in one pass."""
+    kept = store(external_id, image, "preview")
+    store(external_id, image, "thumb")
+    return kept

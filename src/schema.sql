@@ -84,6 +84,11 @@ CREATE TABLE IF NOT EXISTS photo (
   status         TEXT,
   taken_at       TEXT,
   unavailable_at TEXT,
+  -- 'image' or 'video'. A video is listed and played but never scanned: a
+  -- face in a moving frame is blurrier than any photograph of the same person
+  -- and would only add noise to the clustering.
+  kind           TEXT NOT NULL DEFAULT 'image',
+  duration_ms    INTEGER,
   UNIQUE (album_id, source_url)
 );
 

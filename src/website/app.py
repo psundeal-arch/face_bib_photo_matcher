@@ -462,6 +462,16 @@ def race_has_bibs(race_label: str) -> bool:
         return True
 
 
+def count_race_photos_for_label(race_label: str) -> int:
+    event, _ = event_for_race(race_label)
+    if event is None:
+        return 0
+    try:
+        return gallery_db.event_photo_count(gallery_connection(), int(event["event_id"]))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def count_race_persons_for_label(race_label: str) -> int:
     event, _ = event_for_race(race_label)
     if event is None:
@@ -835,6 +845,7 @@ def cover_page() -> Any:
                 "has_bibs": race_has_bibs(label),
                 "cover_image_url": resolve_race_cover_image_url(label),
                 "person_count": count_race_persons_for_label(label),
+                "photo_count": count_race_photos_for_label(label),
             }
         )
     return render_template(
@@ -1017,18 +1028,40 @@ def photo_cache_path(external_id: str, size: str) -> Path:
     return photo_cache.path_for(external_id, size)
 
 
+PHOTO_SIZES = ("thumb", "preview", "full")
+
+
 def build_photo_bytes(external_id: str, size: str) -> Optional[bytes]:
-    """Fetch one photo from its source, resized for a thumbnail if asked."""
+    """One photo at one of our sizes, from the cheapest source we have.
+
+    A grid tile is cut from the preview already on our disk, so a screen of a
+    hundred tiles costs no downloads at all in a scanned album. Only a size we
+    hold nothing for reaches the source.
+    """
+    if size == "thumb":
+        preview_file = photo_cache.path_for(external_id, "preview")
+        if preview_file.is_file():
+            image = decode_image_bgr(preview_file.read_bytes())
+            payload = photo_cache.encode(image, "thumb") if image is not None else None
+            if payload:
+                return payload
+
     import drive_source
 
     raw = drive_source.default_client().download(external_id)
-    if size != "preview":
+    if size == "full":
         return raw  # the original, untouched, for downloads
     image = decode_image_bgr(raw, max_long_edge=PHOTO_PREVIEW_LONG_EDGE)
     if image is None:
         return None
-    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-    return encoded.tobytes() if ok else None
+    if size == "thumb":
+        # We just paid for the original; keep the preview too rather than
+        # fetch the same megabytes again the moment someone opens the photo.
+        try:
+            photo_cache.store(external_id, image, "preview")
+        except Exception:  # noqa: BLE001
+            pass
+    return photo_cache.encode(image, size)
 
 
 @app.get("/photo")
@@ -1043,7 +1076,9 @@ def photo() -> Any:
     asks it to.
     """
     external_id = (request.args.get("id") or "").strip()
-    size = "preview" if (request.args.get("size") or "preview").strip() != "full" else "full"
+    size = (request.args.get("size") or "preview").strip()
+    if size not in PHOTO_SIZES:
+        size = "preview"
     if not external_id:
         return ("id is required", 400)
 
@@ -1064,7 +1099,7 @@ def photo() -> Any:
                     payload = build_photo_bytes(external_id, size)
                 except Exception:
                     payload = None
-                if payload is None and size == "full":
+                if payload is None and size in ("full", "thumb"):
                     # Hand over the preview rather than nothing: the source is
                     # refusing us, and this is the copy we have.
                     cached_preview = photo_cache.path_for(external_id, "preview")
@@ -1121,6 +1156,108 @@ def person_page() -> Any:
         race_label=resolved_race,
         cover_image_url=resolve_race_cover_image_url(resolved_race),
     )
+
+
+# One screen of the grid is about 40 tiles at desktop widths, so a page of 120
+# is three screens ahead of the scroll and one request per three screens.
+EVENT_PAGE_SIZE = 120
+
+
+def event_media(race_label: Optional[str], after: int, limit: int) -> tuple[List[Dict[str, Any]], str, Optional[Any]]:
+    """One page of an event's photos, with the event row that produced it."""
+    event, resolved = event_for_race(race_label)
+    if event is None:
+        return [], resolved, None
+    photos = gallery_db.photos_for_event(
+        gallery_connection(), int(event["event_id"]), after=after, limit=limit
+    )
+    return photos, resolved, event
+
+
+@app.get("/event")
+def event_page() -> Any:
+    """An event's photographs, the way a visitor who has no selfie browses.
+
+    Until now entering an event went straight to the number/selfie search, and
+    the only way to see the photographs themselves was through a person's
+    page. The grid is the event; finding yourself and the people gallery are
+    links on it.
+    """
+    selected_race = (request.args.get("race_label") or "").strip()
+    try:
+        photos, resolved_race, event = event_media(selected_race, 0, EVENT_PAGE_SIZE)
+    except Exception as exc:  # noqa: BLE001
+        return (f"index unavailable: {exc}", 503)
+
+    opened = None
+    item = (request.args.get("item") or "").strip()
+    if event is not None and item.isdigit():
+        opened = gallery_db.photo_detail(
+            gallery_connection(), int(event["event_id"]), int(item)
+        )
+
+    photo_count = person_count = scanning = 0
+    if event is not None:
+        conn = gallery_connection()
+        photo_count = gallery_db.event_photo_count(conn, int(event["event_id"]))
+        person_count = gallery_db.person_count(conn, int(event["event_id"]))
+        scanning = gallery_db.albums_being_scanned(conn, int(event["event_id"]))
+
+    return render_template(
+        "event.html",
+        race_label=resolved_race,
+        photos=photos,
+        photo_count=photo_count,
+        person_count=person_count,
+        has_bibs=race_has_bibs(resolved_race),
+        cover_image_url=resolve_race_cover_image_url(resolved_race),
+        next_after=photos[-1]["photo_id"] if len(photos) == EVENT_PAGE_SIZE else None,
+        opened=opened,
+        event_missing=event is None,
+        scanning=scanning,
+    )
+
+
+@app.get("/api/event/photos")
+def event_photos_api() -> Any:
+    """The next page of tiles, for the scroll."""
+    selected_race = (request.args.get("race_label") or "").strip()
+    after = (request.args.get("after") or "0").strip()
+    try:
+        photos, _, event = event_media(
+            selected_race, int(after) if after.isdigit() else 0, EVENT_PAGE_SIZE
+        )
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"index unavailable: {exc}"}), 503
+    if event is None:
+        return jsonify({"error": "no such event"}), 404
+    return jsonify(
+        {
+            "photos": photos,
+            "next_after": photos[-1]["photo_id"] if len(photos) == EVENT_PAGE_SIZE else None,
+        }
+    )
+
+
+@app.get("/api/event/photo")
+def event_photo_api() -> Any:
+    """One photo, with the people in it and the numbers read off it."""
+    selected_race = (request.args.get("race_label") or "").strip()
+    photo_id = (request.args.get("id") or "").strip()
+    if not photo_id.isdigit():
+        return jsonify({"error": "id is required"}), 400
+    try:
+        event, _ = event_for_race(selected_race)
+        if event is None:
+            return jsonify({"error": "no such event"}), 404
+        detail = gallery_db.photo_detail(
+            gallery_connection(), int(event["event_id"]), int(photo_id)
+        )
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"index unavailable: {exc}"}), 503
+    if detail is None:
+        return jsonify({"error": "not found"}), 404
+    return jsonify(detail)
 
 
 @app.get("/input")

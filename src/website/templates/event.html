@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ race_label }} &mdash; photos</title>
+    <link rel="stylesheet" href="static/styles.css" />
+  </head>
+  <body class="people-theme">
+    {% if cover_image_url %}
+    <div class="people-bg" style="background-image: url('{{ cover_image_url }}');"></div>
+    {% endif %}
+    <div class="people-bg-overlay"></div>
+
+    <main class="people-wrap">
+      <div class="people-header">
+        <a class="people-back" href=".">&#8592; Back to races</a>
+        <h1 class="people-title">{{ race_label }}</h1>
+        {% if event_missing %}
+        <p class="people-count">This race is not in the index.</p>
+        {% else %}
+        <p class="people-count">
+          {{ photo_count }} photo{{ '' if photo_count == 1 else 's' }}
+          {%- if scanning %} so far{% endif %}
+        </p>
+        {% if scanning %}
+        <p class="event-scanning">
+          Still being scanned &mdash; more photographs appear as they are read.
+        </p>
+        {% endif %}
+        {% endif %}
+
+        <nav class="event-tools" aria-label="Ways into this race">
+          <a class="event-tool event-tool-primary" href="input?race_label={{ race_label | urlencode }}">
+            &#128247; Find my photos
+          </a>
+          {% if person_count %}
+          <a class="event-tool" href="persons?race_label={{ race_label | urlencode }}">
+            &#128101; {{ person_count }} people <span class="ai-guessed">(AI guessed)</span>
+          </a>
+          {% endif %}
+        </nav>
+      </div>
+
+      {% if not photos %}
+      <p class="people-empty">
+        {% if event_missing %}
+        Nothing to show until this race has been scanned.
+        {% else %}
+        No photographs in this race yet.
+        {% endif %}
+      </p>
+      {% else %}
+      <section
+        class="media-grid"
+        id="mediaGrid"
+        data-race-label="{{ race_label }}"
+        data-total="{{ photo_count }}"
+        data-scanning="{{ 1 if scanning else 0 }}"
+        data-next-after="{{ next_after if next_after is not none else '' }}"
+      >
+        {% for item in photos %}
+        <a
+          class="media-cell"
+          href="event?race_label={{ race_label | urlencode }}&amp;item={{ item.photo_id }}"
+          data-id="{{ item.photo_id }}"
+          data-name="{{ item.image_name }}"
+          data-preview="{{ item.preview_url }}"
+          data-download="{{ item.download_url }}"
+          aria-label="Open {{ item.label }}"
+        >
+          <img
+            class="media-thumb"
+            src="{{ item.thumb_url }}"
+            alt="{{ item.label }}"
+            loading="lazy"
+            decoding="async"
+          />
+          {% if item.face_count %}
+          <span class="media-badge" title="{{ item.face_count }} faces found">
+            &#128100; {{ item.face_count }}
+          </span>
+          {% endif %}
+        </a>
+        {% endfor %}
+      </section>
+      <div id="gridSentinel" class="grid-sentinel" aria-hidden="true"></div>
+      <p id="gridStatus" class="grid-status" aria-live="polite"></p>
+      {% endif %}
+    </main>
+
+    <div
+      class="lightbox"
+      id="lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Photo"
+      {% if not opened %}hidden{% endif %}
+    >
+      <div class="lightbox-backdrop" data-close="1"></div>
+      <div class="lightbox-panel">
+        <button type="button" class="lightbox-close" id="lightboxClose" aria-label="Close">&times;</button>
+        <a
+          class="lightbox-nav lightbox-prev"
+          id="lightboxPrev"
+          aria-label="Previous photo"
+          {% if opened and opened.prev_id %}href="event?race_label={{ race_label | urlencode }}&amp;item={{ opened.prev_id }}" data-id="{{ opened.prev_id }}"{% else %}hidden{% endif %}
+        >&#8249;</a>
+        <a
+          class="lightbox-nav lightbox-next"
+          id="lightboxNext"
+          aria-label="Next photo"
+          {% if opened and opened.next_id %}href="event?race_label={{ race_label | urlencode }}&amp;item={{ opened.next_id }}" data-id="{{ opened.next_id }}"{% else %}hidden{% endif %}
+        >&#8250;</a>
+
+        <figure class="lightbox-figure">
+          <img
+            class="lightbox-image"
+            id="lightboxImage"
+            {% if opened %}src="{{ opened.preview_url }}" alt="{{ opened.label }}"{% else %}alt=""{% endif %}
+          />
+          <figcaption class="lightbox-caption">
+            <p class="lightbox-name" id="lightboxName">{{ opened.label if opened else '' }}</p>
+            <p class="lightbox-where" id="lightboxWhere">
+              {% if opened %}
+              {{ opened.album_title }} &middot; {{ opened.position }} of {{ photo_count }}
+              {% endif %}
+            </p>
+
+            <div class="lightbox-people" id="lightboxPeople">
+              {% if opened and opened.persons %}
+              <p class="lightbox-people-title">People in this photo</p>
+              <div class="lightbox-people-row">
+                {% for person in opened.persons %}
+                <a
+                  class="lightbox-person"
+                  href="person?race_label={{ race_label | urlencode }}&amp;pid={{ person.pid | urlencode }}"
+                  title="{{ person.photo_count }} photos of this person"
+                >
+                  <img
+                    src="face-crop?race_label={{ race_label | urlencode }}&amp;pid={{ person.pid | urlencode }}"
+                    alt="A person in this photo"
+                    loading="lazy"
+                  />
+                  <span>{{ person.photo_count }}</span>
+                </a>
+                {% endfor %}
+              </div>
+              {% endif %}
+            </div>
+
+            <p class="lightbox-bibs" id="lightboxBibs">
+              {% if opened and opened.bibs %}
+              Numbers read: {{ opened.bibs | join(', ') }}
+              {% endif %}
+            </p>
+
+            <a
+              class="lightbox-download"
+              id="lightboxDownload"
+              {% if opened %}href="{{ opened.download_url }}"{% endif %}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              &#8681; Download the original
+            </a>
+          </figcaption>
+        </figure>
+      </div>
+    </div>
+
+    <script src="static/event.js"></script>
+  </body>
+</html>

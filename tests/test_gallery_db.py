@@ -221,13 +221,29 @@ class TestMatching(GalleryFixture):
         ):
             self.assertIn(key, match)
 
-    def test_an_album_still_scanning_is_not_searched(self) -> None:
+    def set_scan_state(self, state: str) -> None:
         self.conn.close()
         writable = index_db.open_db(self.db_path)
-        writable.execute("UPDATE album SET scan_state = 'scanning'")
+        writable.execute("UPDATE album SET scan_state = ?", (state,))
         writable.commit()
         writable.close()
         self.conn = gallery_db.connect(self.db_path)
+
+    def test_an_album_still_scanning_is_searched_as_far_as_it_has_got(self) -> None:
+        """What has been read is true, so it is shown.
+
+        This used to answer "nothing found" until a scan finished, which for a
+        two-thousand-photo album meant hours of a race being invisible while
+        its photographs were already in the database. A partly scanned album
+        holds fewer photographs than it will, not wrong ones, and the pages
+        that show one say it is still being scanned.
+        """
+        self.set_scan_state("scanning")
+        self.assertEqual(self.photos(self.match(bib="1234")), {"p1", "p3"})
+
+    def test_an_album_whose_scan_failed_stays_hidden(self) -> None:
+        """A failed scan stopped somewhere unknown; that is not a gallery."""
+        self.set_scan_state("failed")
         self.assertEqual(self.match(bib="1234")["matches"], [])
 
 
@@ -419,3 +435,184 @@ class TestCentroid(unittest.TestCase):
         centroid = self.site.centroid_of([a, b])
 
         self.assertAlmostEqual(float(centroid[0]), float(centroid[1]), places=5)
+
+
+class TestTheEventGallery(GalleryFixture):
+    """The grid of an event's photographs, and one photograph in it.
+
+    Until this existed the only way to see an event's photos was to be found
+    in them: enter a number, or upload a selfie, or open somebody's person
+    page. A visitor who is in none of the photographs could see nothing.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        writable = index_db.open_db(self.db_path)
+        writable.execute(
+            """INSERT INTO person (person_id, created_at, status)
+               VALUES ('runner-a', '2026-01-01', 'active')"""
+        )
+        writable.execute(
+            """INSERT INTO person_event (person_id, event_id, photo_count, face_count)
+               VALUES ('runner-a', ?, 2, 2)""",
+            (self.event_id,),
+        )
+        # Both of runner-a's faces: one in p1, one in p2.
+        writable.executemany(
+            "INSERT INTO person_face (person_id, face_id, source) VALUES ('runner-a', ?, 'auto')",
+            [
+                (int(row["face_id"]),)
+                for row in writable.execute(
+                    """SELECT f.face_id FROM face f JOIN photo p ON p.photo_id = f.photo_id
+                        WHERE p.file_name IN ('p1.jpg', 'p2.jpg')
+                        ORDER BY f.face_id LIMIT 2"""
+                )
+            ],
+        )
+        writable.commit()
+        writable.close()
+        self.conn = gallery_db.connect(self.db_path)
+
+    def names(self, photos):
+        return [p["image_name"] for p in photos]
+
+    def photo_id_of(self, file_name: str) -> int:
+        return int(
+            self.conn.execute(
+                "SELECT photo_id FROM photo WHERE file_name = ?", (file_name,)
+            ).fetchone()[0]
+        )
+
+    def test_the_grid_leaves_out_a_photo_the_source_has_dropped(self) -> None:
+        photos = gallery_db.photos_for_event(self.conn, self.event_id)
+        self.assertEqual(self.names(photos), ["p1.jpg", "p2.jpg", "p3.jpg"])
+        self.assertEqual(gallery_db.event_photo_count(self.conn, self.event_id), 3)
+
+    def test_paging_walks_the_whole_event_exactly_once(self) -> None:
+        seen, after = [], 0
+        while True:
+            page = gallery_db.photos_for_event(self.conn, self.event_id, after=after, limit=2)
+            if not page:
+                break
+            seen += self.names(page)
+            after = page[-1]["photo_id"]
+        self.assertEqual(seen, ["p1.jpg", "p2.jpg", "p3.jpg"])
+
+    def test_a_tile_carries_all_three_sizes_and_its_face_count(self) -> None:
+        """The grid, the viewer and the download button each want a different
+        URL, and the badge wants to know how many faces are in the tile."""
+        tile = gallery_db.photos_for_event(self.conn, self.event_id)[0]
+        for key in ("thumb_url", "preview_url", "download_url"):
+            self.assertTrue(tile[key], key)
+        self.assertEqual(tile["face_count"], 1)
+        self.assertEqual(tile["kind"], "image")
+
+    def test_a_photo_knows_who_is_in_it(self) -> None:
+        detail = gallery_db.photo_detail(self.conn, self.event_id, self.photo_id_of("p1.jpg"))
+        self.assertEqual([p["pid"] for p in detail["persons"]], ["runner-a"])
+        self.assertEqual(detail["persons"][0]["photo_count"], 2)
+        self.assertEqual(detail["bibs"], ["1234"])
+
+    def test_a_photo_with_nobody_in_it_still_opens(self) -> None:
+        detail = gallery_db.photo_detail(self.conn, self.event_id, self.photo_id_of("p3.jpg"))
+        self.assertEqual(detail["persons"], [])
+        self.assertEqual(detail["bibs"], ["1234"])
+        self.assertEqual(detail["face_count"], 0)
+
+    def test_the_viewer_can_walk_forwards_and_backwards(self) -> None:
+        first = gallery_db.photo_detail(self.conn, self.event_id, self.photo_id_of("p1.jpg"))
+        middle = gallery_db.photo_detail(self.conn, self.event_id, self.photo_id_of("p2.jpg"))
+        last = gallery_db.photo_detail(self.conn, self.event_id, self.photo_id_of("p3.jpg"))
+        self.assertIsNone(first["prev_id"])
+        self.assertEqual(first["next_id"], middle["photo_id"])
+        self.assertEqual(middle["prev_id"], first["photo_id"])
+        self.assertEqual(last["next_id"], None)
+        self.assertEqual([first["position"], middle["position"], last["position"]], [1, 2, 3])
+
+    def test_a_photo_the_source_dropped_is_not_openable(self) -> None:
+        gone = int(
+            self.conn.execute(
+                "SELECT photo_id FROM photo WHERE file_name = 'gone.jpg'"
+            ).fetchone()[0]
+        )
+        self.assertIsNone(gallery_db.photo_detail(self.conn, self.event_id, gone))
+
+    def test_a_photo_of_another_event_is_not_openable_through_this_one(self) -> None:
+        self.assertIsNone(
+            gallery_db.photo_detail(self.conn, self.picnic_id, self.photo_id_of("p1.jpg"))
+        )
+
+    def test_an_event_that_reads_no_numbers_shows_none(self) -> None:
+        """A year on a T-shirt is not a bib, so a picnic photo carries none."""
+        writable = index_db.open_db(self.db_path)
+        writable.execute(
+            """INSERT INTO album (event_id, title, source_url, provider, report_file,
+                                  scan_state)
+               VALUES (?, 'Picnic', 'https://photos.example/picnic', 'google_photos',
+                       'picnic.json', 'ready')""",
+            (self.picnic_id,),
+        )
+        picnic_album = int(writable.execute("SELECT MAX(album_id) FROM album").fetchone()[0])
+        index_db.write_images(
+            writable,
+            self.store,
+            picnic_album,
+            [
+                {
+                    "source_url": "https://photos.example/pic1",
+                    "file_name": "pic1.jpg",
+                    "faces": [],
+                    "bib_numbers": [{"number": "2016", "confidence": 0.9}],
+                }
+            ],
+        )
+        writable.commit()
+        writable.close()
+        self.conn = gallery_db.connect(self.db_path)
+        detail = gallery_db.photo_detail(
+            self.conn, self.picnic_id, self.photo_id_of("pic1.jpg")
+        )
+        self.assertEqual(detail["bibs"], [])
+
+
+class TestAGalleryOlderThanItsSchema(GalleryFixture):
+    """The site is read-only, so it meets a database the migration has not
+    reached yet: the columns arrive on the next write-open, which may be hours
+    away if a scan is in the middle of a long album."""
+
+    def test_the_grid_still_renders_without_the_media_kind_columns(self) -> None:
+        self.conn.close()
+        writable = index_db.open_db(self.db_path)
+        writable.execute("ALTER TABLE photo DROP COLUMN kind")
+        writable.execute("ALTER TABLE photo DROP COLUMN duration_ms")
+        writable.commit()
+        writable.close()
+        self.conn = gallery_db.connect(self.db_path)
+
+        photos = gallery_db.photos_for_event(self.conn, self.event_id)
+        self.assertEqual([p["image_name"] for p in photos], ["p1.jpg", "p2.jpg", "p3.jpg"])
+        self.assertEqual({p["kind"] for p in photos}, {"image"})
+
+        photo_id = int(
+            self.conn.execute(
+                "SELECT photo_id FROM photo WHERE file_name = 'p1.jpg'"
+            ).fetchone()[0]
+        )
+        detail = gallery_db.photo_detail(self.conn, self.event_id, photo_id)
+        self.assertEqual(detail["image_name"], "p1.jpg")
+        self.assertIsNone(detail["duration_ms"])
+
+
+class TestWhatAPhotographIsCalled(unittest.TestCase):
+    """A Google Photos album gives no file names, only the id in the URL."""
+
+    def test_a_real_file_name_is_kept(self) -> None:
+        self.assertEqual(gallery_db.display_label("BE7I4001.JPG", 7), "BE7I4001.JPG")
+        self.assertEqual(gallery_db.display_label("a/b/two.jpeg", 7), "two.jpeg")
+
+    def test_an_opaque_id_becomes_the_photo_s_place_in_the_album(self) -> None:
+        self.assertEqual(gallery_db.display_label("AP1GczOXS7C8aJsVJWmbVbxc", 42), "Photo 42")
+
+    def test_a_photo_with_neither_is_still_called_something(self) -> None:
+        self.assertEqual(gallery_db.display_label("", None), "Photo")
+        self.assertEqual(gallery_db.display_label(None, 0), "Photo")

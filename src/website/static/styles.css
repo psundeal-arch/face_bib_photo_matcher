@@ -1120,3 +1120,296 @@ pre {
   font-size: 0.85em;
   opacity: 0.7;
 }
+
+/* --------------------------------------------------------------------- */
+/* The event gallery: the grid of photographs, and the viewer over it.    */
+/* Tiles are cropped squares on purpose -- a justified layout would ask   */
+/* the browser to reflow every row as images arrive, and the whole point  */
+/* of the tile is to be cheap.                                           */
+
+.event-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.event-tool {
+  display: inline-block;
+  padding: 9px 16px;
+  border: 1px solid rgba(244, 246, 248, 0.22);
+  border-radius: 999px;
+  background: rgba(16, 20, 28, 0.55);
+  color: var(--people-ink);
+  font-size: 15px;
+  font-weight: 650;
+  text-decoration: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.event-tool:hover {
+  border-color: var(--su-red-soft);
+  background: rgba(32, 38, 50, 0.75);
+}
+
+.event-tool-primary {
+  border-color: transparent;
+  background: var(--su-red);
+}
+
+.event-tool-primary:hover {
+  background: #c51d15;
+  border-color: transparent;
+}
+
+.media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 6px;
+}
+
+.media-cell {
+  position: relative;
+  display: block;
+  aspect-ratio: 1 / 1;
+  overflow: hidden;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  cursor: zoom-in;
+}
+
+.media-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.18s ease;
+}
+
+.media-cell:hover .media-thumb {
+  transform: scale(1.04);
+}
+
+.media-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(8, 11, 16, 0.72);
+  color: var(--people-ink);
+  font-size: 12px;
+  font-weight: 700;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.media-cell:hover .media-badge,
+.media-cell:focus-visible .media-badge {
+  opacity: 1;
+}
+
+.grid-sentinel {
+  height: 1px;
+}
+
+.grid-status {
+  margin: 18px 0 0;
+  color: var(--people-muted);
+  font-size: 15px;
+  min-height: 1.2em;
+}
+
+body.is-lightboxed {
+  overflow: hidden;
+}
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lightbox-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(6, 8, 12, 0.92);
+}
+
+.lightbox-panel {
+  position: relative;
+  width: min(1180px, 100%);
+  max-height: 100vh;
+  padding: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lightbox-figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: calc(100vh - 36px);
+}
+
+.lightbox-image {
+  max-width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lightbox-caption {
+  color: var(--people-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.lightbox-name {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  word-break: break-word;
+}
+
+.lightbox-where,
+.lightbox-bibs {
+  margin: 0;
+  color: var(--people-muted);
+  font-size: 14px;
+}
+
+.lightbox-people-title {
+  margin: 8px 0 6px;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--people-muted);
+}
+
+.lightbox-people-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lightbox-person {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 3px;
+  border: 1px solid rgba(244, 246, 248, 0.18);
+  border-radius: 999px;
+  color: var(--people-ink);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.lightbox-person:hover {
+  border-color: var(--su-red-soft);
+}
+
+.lightbox-person img {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.lightbox-download {
+  align-self: flex-start;
+  margin-top: 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--su-red);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.lightbox-close {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(16, 20, 28, 0.75);
+  color: var(--people-ink);
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 46px;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(16, 20, 28, 0.75);
+  color: var(--people-ink);
+  font-size: 30px;
+  text-decoration: none;
+  user-select: none;
+}
+
+.lightbox-prev { left: 6px; }
+.lightbox-next { right: 6px; }
+
+.lightbox-nav:hover,
+.lightbox-close:hover {
+  background: var(--su-red);
+}
+
+@media (min-width: 768px) {
+  .media-grid {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px;
+  }
+}
+
+@media (max-width: 620px) {
+  .lightbox-panel {
+    padding: 8px;
+  }
+
+  .lightbox-image {
+    max-height: 56vh;
+  }
+}
+
+.race-cover-meta {
+  padding: 0 14px 12px;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.event-scanning {
+  margin: 8px 0 0;
+  padding: 7px 14px;
+  display: inline-block;
+  border-radius: 999px;
+  background: rgba(226, 35, 26, 0.16);
+  border: 1px solid var(--su-red-soft);
+  color: var(--people-ink);
+  font-size: 14px;
+  font-weight: 600;
+}

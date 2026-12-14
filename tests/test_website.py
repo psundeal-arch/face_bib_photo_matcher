@@ -1,6 +1,7 @@
 """The website's HTTP surface, where a wrong answer misleads a visitor."""
 
 import io
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -47,9 +48,6 @@ class TestASearchSaysWhatIsWrong(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.get_json()["error"], "bib_number is required")
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestLinksSurviveThePathPrefix(unittest.TestCase):
@@ -108,3 +106,187 @@ class TestTheZipButtonWorksForDrive(unittest.TestCase):
             content, _ = site.download_url_with_name("https://example.com/a.jpg")
         self.assertEqual(content, b"bytes")
         urlopen.assert_called_once()
+
+
+class TestTheEventGalleryPage(unittest.TestCase):
+    """Entering a race now lands on its photographs.
+
+    The grid has to work without JavaScript -- every tile is a real link and a
+    deep-linked photo renders its viewer server-side -- because that is also
+    what makes a photo shareable and what the crawler and the keyboard get.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import json
+        import tempfile
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        import index_db
+        from vector_store import VectorStore
+
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.db_path = root / "index.db"
+        store = VectorStore(root / "embeddings.f32")
+
+        conn = index_db.open_db(cls.db_path)
+        conn.execute(
+            "INSERT INTO event (slug, label, bib_ocr_enabled) VALUES ('gala', 'Gala', 0)"
+        )
+        event_id = int(conn.execute("SELECT event_id FROM event").fetchone()[0])
+        conn.execute(
+            """INSERT INTO album (event_id, title, source_url, provider, report_file,
+                                  scan_state)
+               VALUES (?, 'Gala night', 'https://photos.app.goo.gl/gala', 'google_photos',
+                       'gala.json', 'ready')""",
+            (event_id,),
+        )
+        album_id = int(conn.execute("SELECT album_id FROM album").fetchone()[0])
+        index_db.write_images(
+            conn,
+            store,
+            album_id,
+            [
+                {
+                    "source_url": "https://lh3.googleusercontent.com/pw/one",
+                    "file_name": "one.jpg",
+                    "width": 4000,
+                    "height": 3000,
+                    "faces": [
+                        {
+                            "face_hash": "f" * 64,
+                            "det_score": 0.9,
+                            "bbox": [100, 100, 220, 260],
+                            "embedding": [0.0] * 511 + [1.0],
+                        }
+                    ],
+                },
+                {
+                    "source_url": "https://lh3.googleusercontent.com/pw/two",
+                    "file_name": "two.jpg",
+                    "faces": [],
+                },
+            ],
+        )
+        conn.execute(
+            "INSERT INTO person (person_id, created_at, status) VALUES ('guest-1', 'now', 'active')"
+        )
+        conn.execute(
+            """INSERT INTO person_event (person_id, event_id, photo_count, face_count)
+               VALUES ('guest-1', ?, 1, 1)""",
+            (event_id,),
+        )
+        conn.execute(
+            """INSERT INTO person_face (person_id, face_id, source)
+               SELECT 'guest-1', face_id, 'auto' FROM face LIMIT 1"""
+        )
+        conn.commit()
+        conn.close()
+
+        cls._env = {
+            "WEBSITE_INDEX_DB": str(cls.db_path),
+            "WEBSITE_RACE_REPORTS_JSON": json.dumps({"Gala": str(root)}),
+        }
+        cls._saved = {k: os.environ.get(k) for k in cls._env}
+        os.environ.update(cls._env)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        for key, value in cls._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        cls.tmp.cleanup()
+
+    def photo_ids(self):
+        import sqlite3
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [int(r[0]) for r in conn.execute("SELECT photo_id FROM photo ORDER BY photo_id")]
+        finally:
+            conn.close()
+
+    def test_the_grid_lists_the_photographs(self) -> None:
+        page = site.app.test_client().get("/event?race_label=Gala")
+        self.assertEqual(page.status_code, 200)
+        body = page.get_data(as_text=True)
+        self.assertEqual(body.count('class="media-cell"'), 2)
+        self.assertIn("2 photos", body)
+        # A tile asks for the tile-sized image, not the preview.
+        self.assertIn("=w400-h400-c", body)
+
+    def test_a_race_with_no_numbers_offers_the_people_gallery_and_find_me(self) -> None:
+        body = site.app.test_client().get("/event?race_label=Gala").get_data(as_text=True)
+        self.assertIn("input?race_label=Gala", body)
+        self.assertIn("persons?race_label=Gala", body)
+
+    def test_a_deep_linked_photo_renders_its_viewer_without_javascript(self) -> None:
+        first = self.photo_ids()[0]
+        body = site.app.test_client().get(
+            f"/event?race_label=Gala&item={first}"
+        ).get_data(as_text=True)
+        self.assertIn('id="lightbox"', body)
+        self.assertNotIn('id="lightbox"\n      role="dialog"\n      aria-modal="true"\n      aria-label="Photo"\n      hidden', body)
+        self.assertIn("one.jpg", body)
+        # The photograph knows who is in it: that is the link a search-only
+        # front end cannot offer.
+        self.assertIn("pid=guest-1", body)
+
+    def test_an_event_with_no_numbers_shows_no_numbers_line(self) -> None:
+        first = self.photo_ids()[0]
+        body = site.app.test_client().get(
+            f"/event?race_label=Gala&item={first}"
+        ).get_data(as_text=True)
+        self.assertNotIn("Numbers read:", body)
+
+    def test_the_scroll_endpoint_pages_and_then_stops(self) -> None:
+        client = site.app.test_client()
+        first = client.get("/api/event/photos?race_label=Gala&after=0").get_json()
+        self.assertEqual(len(first["photos"]), 2)
+        self.assertIsNone(first["next_after"])  # fewer than a full page: the end
+        last_id = first["photos"][-1]["photo_id"]
+        tail = client.get(f"/api/event/photos?race_label=Gala&after={last_id}").get_json()
+        self.assertEqual(tail["photos"], [])
+
+    def test_one_photo_can_be_asked_for_on_its_own(self) -> None:
+        first = self.photo_ids()[0]
+        detail = site.app.test_client().get(
+            f"/api/event/photo?race_label=Gala&id={first}"
+        ).get_json()
+        self.assertEqual(detail["image_name"], "one.jpg")
+        self.assertEqual([p["pid"] for p in detail["persons"]], ["guest-1"])
+        self.assertEqual(detail["position"], 1)
+
+    def test_a_photo_id_that_is_not_in_this_event_is_not_found(self) -> None:
+        response = site.app.test_client().get("/api/event/photo?race_label=Gala&id=999999")
+        self.assertEqual(response.status_code, 404)
+
+    def test_a_missing_id_is_refused_rather_than_guessed(self) -> None:
+        response = site.app.test_client().get("/api/event/photo?race_label=Gala&id=")
+        self.assertEqual(response.status_code, 400)
+
+    def test_a_running_scan_is_shown_as_such_and_not_hidden(self) -> None:
+        """The page exists while the scan runs, and admits it is incomplete."""
+        import sqlite3
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE album SET scan_state = 'scanning'")
+        conn.commit()
+        conn.close()
+        try:
+            body = site.app.test_client().get("/event?race_label=Gala").get_data(as_text=True)
+            self.assertIn("Still being scanned", body)
+            self.assertIn("2 photos so far", body)
+            self.assertEqual(body.count('class="media-cell"'), 2)
+        finally:
+            conn = sqlite3.connect(self.db_path)
+            conn.execute("UPDATE album SET scan_state = 'ready'")
+            conn.commit()
+            conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
