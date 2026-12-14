@@ -1541,11 +1541,3 @@ body.is-lightboxed {
   outline: 2px solid rgba(17, 17, 17, 0.12);
 }
 
-/* Ticking a stacked card takes the one photograph you can see. Taking the
-   whole burst is its own tick, right beside it, so thirty files never
-   arrive because somebody ticked one picture. */
-.thumb-select-whole-burst {
-  top: 42px;
-  background: rgba(17, 17, 17, 0.82);
-  color: #fff;
-}

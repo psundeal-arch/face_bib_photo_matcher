@@ -25,8 +25,7 @@
           <p class="results-burst-note">
             Shots taken within seconds are stacked &mdash; {{ payload.match_images|length }}
             photos in {{ payload.match_moment_count }} cards. Only the photo you see is
-            picked; a stacked card has <strong>Pick all</strong> to take the whole
-            burst, and <strong>+N</strong> opens it.
+            picked; <strong>+N</strong> opens the rest, and you can pick those too.
           </p>
           <label class="results-select-all">
             <input type="checkbox" id="showEveryFrame" />
@@ -74,10 +73,6 @@
                 Pick
               </label>
               {% if folded %}
-              <label class="thumb-select thumb-select-whole-burst">
-                <input type="checkbox" class="thumb-burst-all" data-moment="{{ item.moment }}" />
-                Pick all {{ item.moment_size }}
-              </label>
               <button type="button" class="thumb-burst-badge" data-open-moment="{{ item.moment }}"
                       title="{{ item.moment_size }} shots within a few seconds -- click to open">
                 +{{ item.moment_size - 1 }}
@@ -192,7 +187,7 @@
           selectionSummaryEl.textContent = "Selected: " + checkedCount + " / " + pickEls.length;
         }
 
-        var stacks = wireBurstStacks(pickEls, refreshSelectAllState);
+        wireBurstStacks(pickEls, refreshSelectAllState);
 
         selectAllEl.addEventListener("change", function () {
           var checked = selectAllEl.checked;
@@ -200,7 +195,6 @@
             el.checked = checked;
           });
           selectAllEl.indeterminate = false;
-          stacks.refreshAll();
           refreshSelectAllState();
         });
 
