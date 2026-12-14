@@ -114,6 +114,11 @@ def default_paths(db_arg: Optional[str], vectors_arg: Optional[str]) -> Tuple[Pa
     return db_path, vec_path
 
 
+def _clean_text(value) -> Optional[str]:
+    text = str(value or "").strip()
+    return text or None
+
+
 def _as_float(value) -> Optional[float]:
     try:
         return float(value)
@@ -439,8 +444,9 @@ def write_images(
         if photo_id is None:
             cur = conn.execute(
                 """INSERT INTO photo (album_id, source_url, external_id, file_name,
-                                      width, height, media_index, status, unavailable_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                      width, height, media_index, taken_at,
+                                      status, unavailable_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     album_id,
                     source_url,
@@ -449,6 +455,7 @@ def write_images(
                     image.get("width"),
                     image.get("height"),
                     image.get("media_index"),
+                    _clean_text(image.get("taken_at")),
                     status,
                     gone,
                 ),
@@ -478,7 +485,8 @@ def write_images(
                           width = COALESCE(?, width),
                           height = COALESCE(?, height),
                           file_name = COALESCE(?, file_name),
-                          external_id = COALESCE(?, external_id)
+                          external_id = COALESCE(?, external_id),
+                          taken_at = COALESCE(?, taken_at)
                     WHERE photo_id = ?""",
                 (
                     status,
@@ -486,6 +494,7 @@ def write_images(
                     image.get("height"),
                     resolve_image_name(image),
                     image.get("external_id") or drive_file_id(source_url) or None,
+                    _clean_text(image.get("taken_at")),
                     photo_id,
                 ),
             )

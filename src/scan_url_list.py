@@ -120,6 +120,22 @@ def _is_gone(exc: BaseException) -> bool:
     return code in (403, 404, 410)
 
 
+def taken_at_by_url(src: Dict[str, Any]) -> Dict[str, str]:
+    """When each photograph was taken, where the URL list says.
+
+    Only the album knows: the bytes we fetch carry no date we can trust,
+    and the album's own order is only roughly chronological.
+    """
+    stamps = src.get("taken_at")
+    if not isinstance(stamps, dict):
+        return {}
+    return {
+        str(url).strip(): str(when).strip()
+        for url, when in stamps.items()
+        if isinstance(url, str) and str(url).strip() and str(when or "").strip()
+    }
+
+
 def file_names_by_url(src: Dict[str, Any]) -> Dict[str, str]:
     """Real file names, where the URL list carries them.
 
@@ -201,6 +217,7 @@ def scan(
     index_db.set_scan_state(conn, album_id, "scanning")
 
     names = file_names_by_url(src)
+    taken = taken_at_by_url(src)
     processed = index_db.scanned_source_urls(conn, album_id, include_errors=not retry_errors)
     todo = [(i, u) for i, u in enumerate(urls, start=1) if u not in processed]
     if processed:
@@ -247,6 +264,9 @@ def scan(
                         )
                 else:
                     refused = 0
+                when = taken.get(str(res.get("source_url") or ""))
+                if when:
+                    res["taken_at"] = when
                 batch.append(res)
                 done += 1
                 if len(batch) >= checkpoint_batch:

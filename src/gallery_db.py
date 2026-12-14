@@ -933,16 +933,23 @@ def person_detail(
             "source_url": photo["source_url"],
             "preview_url": photo_preview_url(str(photo["source_url"])),
             "download_url": photo_download_url(str(photo["source_url"])),
+            "taken_at": _column(photo, "taken_at"),
         }
         for photo in conn.execute(
-            """SELECT DISTINCT p.photo_id, p.source_url, p.file_name
+            # Newest first, which is what someone looking for themselves
+            # wants. Only the album knows when a photograph was taken, so
+            # where it was never recorded -- a RunSignup race, anything
+            # scanned before the time was kept -- those fall in behind, in
+            # the order they have always had, rather than scattering through
+            # the page as if they had no date because they were old.
+            """SELECT DISTINCT p.photo_id, p.source_url, p.file_name, p.taken_at
                  FROM person_face pf
                  JOIN face f  ON f.face_id = pf.face_id
                  JOIN photo p ON p.photo_id = f.photo_id
                  JOIN album a ON a.album_id = p.album_id
                 WHERE pf.person_id = ? AND a.scan_state IN ('ready', 'scanning')
                   AND p.unavailable_at IS NULL
-                ORDER BY p.file_name""",
+                ORDER BY (p.taken_at IS NULL), p.taken_at DESC, p.file_name""",
             (person_id,),
         )
     ]

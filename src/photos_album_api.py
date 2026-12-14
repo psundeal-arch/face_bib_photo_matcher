@@ -148,6 +148,12 @@ def url_list_payload(
     """
     urls: List[str] = []
     videos: List[Dict[str, Any]] = []
+    # When each photograph was taken. The album knows, and it is the only
+    # place that does -- nothing in the image we fetch says it, and the
+    # album's own order is only roughly chronological (one in seven items
+    # sits out of order, mostly bursts a second apart). Thrown away here
+    # once, it cost a re-listing of every album to get back.
+    taken: Dict[str, str] = {}
     for item in items:
         url = media_url(item)
         if not url:
@@ -156,11 +162,15 @@ def url_list_payload(
             videos.append(video_record(item))
         else:
             urls.append(url)
+        when = taken_at(item)
+        if when:
+            taken[url] = when
     return {
         "album_title": album_title,
         "album_url": share_url,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "urls": urls,
+        "taken_at": taken,
         "videos": videos,
     }
 
