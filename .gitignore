@@ -24,3 +24,6 @@ migrate.log
 
 # Snapshots of the index and its vectors (see backup_index.sh).
 backups/
+
+# Our own copies of source photos (see src/photo_cache.py).
+photo_cache/

@@ -30,6 +30,7 @@ from app_config import get_section, load_yaml_config
 import gallery_db
 from image_io import DEFAULT_MAX_LONG_EDGE, decode_image_bgr
 from vector_store import VectorStore
+import photo_cache
 from photo_urls import (
     drive_file_id,
     photo_download_url,
@@ -53,7 +54,7 @@ STATIC_IMAGES_DIR = APP_DIR / "static" / "images"
 # instead of the photo takes each tile from ~1.2MB to ~15KB.
 FACE_CROP_CACHE_DIR = Path(tempfile.gettempdir()) / "fbpm_face_crops"
 # Drive serves no usable image URL, so previews are fetched once and kept here.
-PHOTO_CACHE_DIR = Path(tempfile.gettempdir()) / "fbpm_photos"
+PHOTO_CACHE_DIR = photo_cache.cache_dir()
 FACE_CROP_PX = 320  # tile is ~166 CSS px; 320 stays sharp at 2x DPR
 FACE_CROP_JPEG_QUALITY = 82
 _face_crop_locks: Dict[str, threading.Lock] = {}
@@ -896,13 +897,34 @@ def _source_image_bytes(url: str) -> bytes:
         if hit is not None:
             _source_bytes_cache.move_to_end(url)
             return hit
-    data = _fetch_source_bytes(url)
+    try:
+        data = _fetch_source_bytes(url)
+    except Exception:
+        # The source can refuse us -- throttling, or the folder pulled. Our own
+        # preview is lower resolution than the original, and a soft crop beats
+        # a broken tile.
+        fallback = _cached_preview_bytes(url)
+        if fallback is None:
+            raise
+        data = fallback
     with _source_bytes_cache_guard:
         _source_bytes_cache[url] = data
         _source_bytes_cache.move_to_end(url)
         while len(_source_bytes_cache) > SOURCE_CACHE_MAX:
             _source_bytes_cache.popitem(last=False)
     return data
+
+
+def _cached_preview_bytes(url: str) -> Optional[bytes]:
+    """The copy we kept when this photograph was scanned, if we kept one."""
+    external_id = _drive_id_from_any(url)
+    if not external_id:
+        return None
+    path = photo_cache.path_for(external_id, "preview")
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except OSError:
+        return None
 
 
 def _face_crop_lock(key: str) -> threading.Lock:
@@ -977,12 +999,11 @@ def face_crop() -> Any:
     return response
 
 
-PHOTO_PREVIEW_LONG_EDGE = 1600
+PHOTO_PREVIEW_LONG_EDGE = photo_cache.PREVIEW_LONG_EDGE
 
 
 def photo_cache_path(external_id: str, size: str) -> Path:
-    key = hashlib.sha256(f"{external_id}|{size}".encode("utf-8")).hexdigest()
-    return PHOTO_CACHE_DIR / f"{key}.jpg"
+    return photo_cache.path_for(external_id, size)
 
 
 def build_photo_bytes(external_id: str, size: str) -> Optional[bytes]:
@@ -1032,6 +1053,14 @@ def photo() -> Any:
                     payload = build_photo_bytes(external_id, size)
                 except Exception:
                     payload = None
+                if payload is None and size == "full":
+                    # Hand over the preview rather than nothing: the source is
+                    # refusing us, and this is the copy we have.
+                    cached_preview = photo_cache.path_for(external_id, "preview")
+                    if cached_preview.is_file():
+                        return send_file(
+                            cached_preview, mimetype="image/jpeg", conditional=True
+                        )
                 if payload is None:
                     return ("photo unavailable", 502)
                 PHOTO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
