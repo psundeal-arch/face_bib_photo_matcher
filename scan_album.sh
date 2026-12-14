@@ -1,10 +1,14 @@
 #!/bin/bash
-# Scan one album's URL list and build its people index.
+# Scan one album's URL list into index.db.
 #
-# Usage: [EVENT_LABEL="<race>"] ./scan_album.sh <reports_dir>/<name>.urls.json [workers]
-#   writes into index.db, then <reports_dir>/<name>.json and <name>.persons.json,
-#   and finally imports those people into the database, which is what the site
-#   reads. A gallery that is only a sidecar file is invisible to the site.
+# Usage: [EVENT_LABEL="<race>"] [CLUSTER=1] ./scan_album.sh <reports_dir>/<name>.urls.json [workers]
+#   writes into index.db and then <reports_dir>/<name>.json.
+#
+# Clustering faces into people is NOT part of a scan: the site shows an album
+# while it is still being scanned, and whether to group this album's faces into
+# people is a separate decision, taken once the photographs are all in. Run
+# ./cluster_album.sh on the report when you want it, or pass CLUSTER=1 here to
+# chain it onto a scan that finishes cleanly.
 #
 # EVENT_LABEL is which event the photos belong to, and must match the label in
 # config.yaml's race_reports. Several albums of one race (the Redmond locations)
@@ -44,36 +48,11 @@ sudo -n systemd-run --scope --quiet -p MemoryMax=7G --uid="$(id -un)" \
 grep -q '"summary"' "$PART" 2>/dev/null || { echo "[$(date -Is)] scan did not finish; re-run to resume (progress is in index.db)"; exit 1; }
 mv "$PART" "$REPORT"
 
-echo "[$(date -Is)] building people index"
-SIDECAR="${REPORT%.json}.persons.json"
-PREVIOUS=""
-if [ -f "$SIDECAR" ]; then
-  # Keep a copy: the import reads it to hand the same person ids back out, so
-  # that bookmarks and shared links survive a re-clustering.
-  PREVIOUS="$(mktemp)"
-  cp "$SIDECAR" "$PREVIOUS"
-fi
-
-.venv/bin/python src/build_person_index.py "$DIR/" --face-crops --provider cpu --min-samples 2 2>&1 \
-  | grep -E 'ignoring|owners|merges|persons \('
-
-# Where this event's gallery is built. A race photographed at several
-# locations has a merged sidecar elsewhere (publish_merged.sh), and importing
-# this one album's people would add a second, overlapping set of people to
-# the same event.
-GALLERY_DIR="$(.venv/bin/python src/event_gallery_dir.py "${EVENT_LABEL:-}")"
-
-if [ -z "${EVENT_LABEL:-}" ]; then
-  echo "[$(date -Is)] no EVENT_LABEL, so these people stay in the sidecar only"
-elif [ -n "$GALLERY_DIR" ] && [ "${GALLERY_DIR%/}" != "${DIR%/}" ]; then
-  echo "[$(date -Is)] $EVENT_LABEL's gallery comes from $GALLERY_DIR; run publish_merged.sh"
+if [ "${CLUSTER:-0}" = "1" ]; then
+  EVENT_LABEL="${EVENT_LABEL:-}" ./cluster_album.sh "$REPORT"
 else
-  echo "[$(date -Is)] importing people into index.db"
-  .venv/bin/python src/index_db.py ingest-persons "$SIDECAR" \
-    --event-label "$EVENT_LABEL" \
-    ${PREVIOUS:+--inherit-ids "$PREVIOUS"} 2>&1 | tail -3
+  echo "[$(date -Is)] people not clustered (default). To group this album's faces:"
+  echo "    EVENT_LABEL=\"${EVENT_LABEL:-<race>}\" ./cluster_album.sh $REPORT"
 fi
-
-if [ -n "$PREVIOUS" ]; then rm -f "$PREVIOUS"; fi
 
 echo "[$(date -Is)] album ready: $REPORT"
