@@ -281,7 +281,9 @@ class TestTheEventGalleryPage(unittest.TestCase):
             self.assertIn("Still being scanned", body)
             # The template lays the count out over several lines; a browser
             # collapses that, so the test reads it the way a visitor does.
-            self.assertIn("2 photos so far", " ".join(body.split()))
+            # The faces are the point of the gallery, so they are counted
+            # beside the photographs -- and while a scan runs, both climb.
+            self.assertIn("2 photos &middot; 1 face found so far", " ".join(body.split()))
             self.assertEqual(body.count('class="media-cell"'), 2)
         finally:
             conn = sqlite3.connect(self.db_path)

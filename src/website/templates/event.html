@@ -21,9 +21,11 @@
         {% else %}
         <p class="people-count">
           {% if show == 'videos' %}
-          {{ photo_count }} video{{ '' if photo_count == 1 else 's' }}
+          {{ "{:,}".format(photo_count) }} video{{ '' if photo_count == 1 else 's' }}
           {% else %}
-          {{ photo_count }} photo{{ '' if photo_count == 1 else 's' }}
+          {{ "{:,}".format(photo_count) }} photo{{ '' if photo_count == 1 else 's' }}
+          {%- if face_count %} &middot; {{ "{:,}".format(face_count) }}
+          face{{ '' if face_count == 1 else 's' }} found{% endif %}
           {% endif %}
           {%- if scanning %} so far{% endif %}
         </p>

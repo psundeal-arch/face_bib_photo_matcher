@@ -805,3 +805,52 @@ class TestAPhotographThatTurnsOutToBeAVideo(unittest.TestCase):
         videos = gallery_db.photos_for_event(gallery, self.event_id, kind="video")
         self.assertEqual(len(videos), 1)
         self.assertEqual(videos[0]["duration_ms"], 44597)
+
+
+class TestCountingAnEventsFaces(unittest.TestCase):
+    """The number that says what the gallery is for."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.db_path = root / "index.db"
+        store = VectorStore(root / "embeddings.f32")
+        conn = index_db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        self.event_id, album_id = index_db.ensure_scan_album(
+            conn, "Gala", "reports/gala.json"
+        )
+        index_db.write_images(conn, store, album_id, [
+            {"source_url": "https://lh3/pw/a", "image_name": "a.jpg", "status": "ok",
+             "faces": [{"face_hash": f"a{i}", "det_score": 0.9,
+                        "bbox": {"left": 1, "top": 1, "right": 9, "bottom": 9},
+                        "embedding": [0.1] * 512} for i in range(3)]},
+            {"source_url": "https://lh3/pw/b", "image_name": "b.jpg", "status": "ok",
+             "faces": [{"face_hash": "b0", "det_score": 0.9,
+                        "bbox": {"left": 1, "top": 1, "right": 9, "bottom": 9},
+                        "embedding": [0.2] * 512}]},
+            {"source_url": "https://lh3/pw/c", "image_name": "c.jpg", "status": "ok",
+             "faces": []},
+        ])
+        conn.commit()
+        self.conn = conn
+
+    def test_it_counts_every_face_in_the_event(self) -> None:
+        gallery = gallery_db.connect(self.db_path)
+        self.assertEqual(gallery_db.event_face_count(gallery, self.event_id), 4)
+
+    def test_a_photograph_that_has_gone_takes_its_faces_out_of_the_count(self) -> None:
+        self.conn.execute(
+            "UPDATE photo SET unavailable_at = '2026-01-01' WHERE source_url = ?",
+            ("https://lh3/pw/a",),
+        )
+        self.conn.commit()
+        gallery = gallery_db.connect(self.db_path)
+        self.assertEqual(gallery_db.event_face_count(gallery, self.event_id), 1)
+
+    def test_an_album_whose_scan_failed_is_not_counted(self) -> None:
+        self.conn.execute("UPDATE album SET scan_state = 'failed'")
+        self.conn.commit()
+        gallery = gallery_db.connect(self.db_path)
+        self.assertEqual(gallery_db.event_face_count(gallery, self.event_id), 0)

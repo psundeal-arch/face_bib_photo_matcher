@@ -511,6 +511,27 @@ def event_media_counts(conn: sqlite3.Connection, event_id: int) -> Dict[str, int
     return counts
 
 
+def event_face_count(conn: sqlite3.Connection, event_id: int) -> int:
+    """How many faces this event's photographs have given up.
+
+    It is the number that says what the gallery is actually for: 9,574
+    photographs is a pile, 30,000 faces in them is what makes a person
+    findable. While a scan runs it climbs, which is also the clearest sign
+    that the scan is getting somewhere.
+    """
+    return int(
+        conn.execute(
+            """SELECT COUNT(*) FROM face f
+                 JOIN photo p ON p.photo_id = f.photo_id
+                 JOIN album a ON a.album_id = p.album_id
+                WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning')
+                  AND p.unavailable_at IS NULL""",
+            (event_id,),
+        ).fetchone()[0]
+        or 0
+    )
+
+
 def event_photo_count(conn: sqlite3.Connection, event_id: int) -> int:
     """How many photos and videos of this event the site can show."""
     return int(

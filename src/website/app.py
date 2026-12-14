@@ -1252,12 +1252,13 @@ def event_page() -> Any:
         return (f"index unavailable: {exc}", 503)
 
     counts = {"image": 0, "video": 0}
-    person_count = scanning = 0
+    person_count = scanning = face_count = 0
     if event is not None:
         conn = gallery_connection()
         counts = gallery_db.event_media_counts(conn, int(event["event_id"]))
         person_count = gallery_db.person_count(conn, int(event["event_id"]))
         scanning = gallery_db.albums_being_scanned(conn, int(event["event_id"]))
+        face_count = gallery_db.event_face_count(conn, int(event["event_id"]))
     photo_count = counts["image"] if show == "photos" else counts["video"]
 
     return render_template(
@@ -1275,6 +1276,7 @@ def event_page() -> Any:
         show=show,
         image_count=counts["image"],
         video_count=counts["video"],
+        face_count=face_count,
     )
 
 
