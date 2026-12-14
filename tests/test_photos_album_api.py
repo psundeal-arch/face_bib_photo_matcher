@@ -105,6 +105,9 @@ class TestPagingThroughTheWholeAlbum(unittest.TestCase):
         def get(self, url, timeout=0):
             return type("R", (), {
                 "text": '<title>Gala - Google Photos</title>"boq_photosuiserver_1.0"',
+                # Where the request landed: a share link is often a short one
+                # that redirects, and that is where the key is found.
+                "url": SHARE,
                 "raise_for_status": lambda self: None,
             })()
 
@@ -216,3 +219,51 @@ class TestAnAlbumThatAnswersWithNothing(unittest.TestCase):
 
     def test_a_first_run_may_write_an_empty_list(self) -> None:
         self.assertEqual(api.main([SHARE, self.out]), 0)
+
+
+class TestAShortShareLink(unittest.TestCase):
+    """What people pass round is the short link, and it carries neither the
+    album id nor the key."""
+
+    FULL = ("https://photos.google.com/share/AF1QipMyrHYfJbYFsE"
+            "?key=a2VhSTRvZFp5U0tscURQaU16S3pNNVdEWmN3YWNB")
+
+    class FakeSession:
+        def __init__(self, body):
+            self.body = body
+            self.asked = []
+
+        def get(self, url, timeout=0):
+            self.asked.append(url)
+            body = self.body
+
+            class R:
+                text = body
+
+                def raise_for_status(self):
+                    return None
+
+            return R()
+
+    def test_the_short_link_is_asked_where_it_points(self) -> None:
+        # The page escapes the "=" the way a script would.
+        escaped = self.FULL.replace("=", "\\u003d")
+        session = self.FakeSession(f'junk ["{escaped}",null] junk')
+        found = api.resolve_share_url(session, "https://photos.app.goo.gl/abc123")
+        self.assertEqual(found, self.FULL)
+        self.assertTrue(session.asked[0].endswith("?d=1"),
+                        "the plain page decides where to go in its own script")
+
+    def test_a_full_link_is_left_alone(self) -> None:
+        session = self.FakeSession("")
+        self.assertEqual(api.resolve_share_url(session, self.FULL), self.FULL)
+        self.assertEqual(session.asked, [], "nothing to look up")
+
+    def test_a_short_link_that_says_nothing_is_an_error(self) -> None:
+        session = self.FakeSession("a page about something else")
+        with self.assertRaises(api.AlbumError):
+            api.resolve_share_url(session, "https://photos.app.goo.gl/abc123")
+
+    def test_a_link_that_is_neither_is_an_error(self) -> None:
+        with self.assertRaises(api.AlbumError):
+            api.resolve_share_url(self.FakeSession(""), "https://example.com/album")

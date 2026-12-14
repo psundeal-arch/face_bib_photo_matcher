@@ -183,6 +183,35 @@ def _album_page(session, share_url: str) -> Tuple[str, str]:
     return clean or "Untitled album", (boot.group(1) if boot else DEFAULT_BOOT)
 
 
+SHORT_HOST = "photos.app.goo.gl"
+_FULL_SHARE_RE = re.compile(
+    r"https://photos\.google\.com/share/AF1Qip[\w-]+\?key=[\w-]+"
+)
+
+
+def resolve_share_url(session, share_url: str) -> str:
+    """The full share URL, for a link in whatever form it was passed on in.
+
+    What people hand round is the short photos.app.goo.gl form, and it
+    carries neither the album id nor the key. It does not redirect either:
+    it answers with a Firebase dynamic-link page that decides where to go in
+    its own script, so following it lands nowhere new. Asking that page for
+    its own debug view (`?d=1`) is what makes it say where it points.
+    """
+    if _SHARE_RE.search(share_url or ""):
+        return share_url
+    if SHORT_HOST not in (share_url or ""):
+        raise AlbumError(f"not a shared-album URL: {share_url!r}")
+    joiner = "&" if "?" in share_url else "?"
+    reply = session.get(f"{share_url}{joiner}d=1", timeout=60)
+    reply.raise_for_status()
+    text = reply.text.replace("\\u003d", "=").replace("\\u0026", "&")
+    found = _FULL_SHARE_RE.search(text)
+    if not found:
+        raise AlbumError(f"{share_url!r} does not say which album it points at")
+    return found.group(0)
+
+
 def _fetch_page(
     session, album_id: str, key: str, token: Optional[str], boot: str
 ) -> Dict[str, Any]:
@@ -208,8 +237,9 @@ def enumerate_album(
     share_url: str, max_pages: int = 400, progress=None
 ) -> Tuple[str, List[Any]]:
     """Every item in the album, in the album's own order."""
-    album_id, key = parse_share_url(share_url)
     session = _session()
+    share_url = resolve_share_url(session, share_url)
+    album_id, key = parse_share_url(share_url)
     title, boot = _album_page(session, share_url)
 
     items: List[Any] = []
