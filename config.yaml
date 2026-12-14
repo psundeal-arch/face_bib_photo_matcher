@@ -55,9 +55,21 @@ website:
 # Google Drive photo source. Credentials stay outside the repo; see README,
 # "Google Drive source", for which of the two to use and how to create it.
 drive:
+  # Simplest path, and no account involved: a folder shared with "anyone with
+  # the link" can be listed and downloaded with an API key alone. Restrict the
+  # key to the Drive API in the Google Cloud console.
+  #
+  # This file is committed, so keep the key out of it: set DRIVE_API_KEY in the
+  # environment, or point api_key_file at a file outside the repo (mode 600).
+  api_key_file: "~/.config/face_bib/drive_api_key"
+  api_key: ""
   # A service account key. Preferred: it needs no interactive consent, which a
-  # server has no way to give.
-  service_account_file: ""
+  # server has no way to give -- and, unlike an API key, it makes the request
+  # an authenticated one. An API key is not a credential: downloads under it
+  # are anonymous traffic, and Google's abuse guard cut us off after a few
+  # hundred originals with an HTML 403. The same folder, read with this key,
+  # kept working while that block was still in force.
+  service_account_file: "~/.config/face_bib/drive_service_account.json"
   # With domain-wide delegation, the Workspace user to act as -- the service
   # account then sees what that user sees, so folders need no extra sharing.
   # Leave empty to act as the service account itself, which only sees folders
