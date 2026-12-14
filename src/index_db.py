@@ -613,6 +613,42 @@ def refresh_album_rows(conn: sqlite3.Connection, album_id: int) -> None:
     )
 
 
+def cmd_set_person(conn: sqlite3.Connection, args) -> int:
+    """Hide one person, or put them back.
+
+    Written down as well as applied. A clustering that is run again builds
+    its people from the photographs, and would hand this one straight back;
+    the log is what a later re-clustering can replay, and what says why a
+    person is missing when somebody asks.
+    """
+    row = conn.execute(
+        "SELECT status FROM person WHERE person_id = ?", (args.person_id,)
+    ).fetchone()
+    if row is None:
+        print(f"no person {args.person_id!r} in this index")
+        return 2
+
+    was = str(row["status"] or "active")
+    conn.execute(
+        "UPDATE person SET status = ? WHERE person_id = ?",
+        (args.status, args.person_id),
+    )
+    conn.execute(
+        "INSERT INTO identity_edit (ts, action, payload_json) VALUES (?, ?, ?)",
+        (now_iso(), f"status:{args.status}",
+         json.dumps({"person_id": args.person_id, "was": was,
+                     "why": args.why}, ensure_ascii=False)),
+    )
+    conn.commit()
+    faces = conn.execute(
+        "SELECT COUNT(*) FROM person_face WHERE person_id = ?", (args.person_id,)
+    ).fetchone()[0]
+    print(f"{args.person_id}: {was} -> {args.status} ({faces} faces)")
+    if args.why:
+        print(f"  why: {args.why}")
+    return 0
+
+
 def ensure_scan_album(
     conn: sqlite3.Connection,
     event_label: str,
@@ -1411,12 +1447,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="an earlier sidecar whose person ids to keep where the clusters match",
     )
 
+    p_hide = sub.add_parser(
+        "set-person",
+        help="hide a person from the gallery, or put them back",
+    )
+    p_hide.add_argument("person_id")
+    p_hide.add_argument(
+        "--status", choices=("active", "hidden"), required=True,
+        help="hidden takes them out of the gallery, the count and their own page",
+    )
+    p_hide.add_argument("--why", default="", help="recorded with the change")
+
     sub.add_parser("events", help="list what the database holds")
 
     args = parser.parse_args(argv)
     db_path, vec_path = default_paths(args.db, args.vectors)
     conn = open_db(db_path)
     store = VectorStore(vec_path)
+
+    if args.command == "set-person":
+        return cmd_set_person(conn, args)
 
     if args.command == "ingest":
         store.set_model(args.model_name)

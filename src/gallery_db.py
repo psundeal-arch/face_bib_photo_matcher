@@ -753,9 +753,13 @@ def _column(row: sqlite3.Row, name: str) -> Any:
 
 
 def person_count(conn: sqlite3.Connection, event_id: int) -> int:
+    """How many people this event offers -- the hidden ones are not offered."""
     return int(
         conn.execute(
-            "SELECT COUNT(*) FROM person_event WHERE event_id = ?", (event_id,)
+            """SELECT COUNT(*) FROM person_event pe
+                 JOIN person p ON p.person_id = pe.person_id
+                WHERE pe.event_id = ? AND p.status = 'active'""",
+            (event_id,),
         ).fetchone()[0]
     )
 
@@ -892,9 +896,12 @@ def person_detail(
     if not person_id:
         return None
 
+    # A hidden person is hidden from their own page too: the gallery link is
+    # gone, but the link people already have is the one that matters.
     row = conn.execute(
         """SELECT pe.* FROM person_event pe
-            WHERE pe.event_id = ? AND pe.person_id = ?""",
+             JOIN person p ON p.person_id = pe.person_id
+            WHERE pe.event_id = ? AND pe.person_id = ? AND p.status = 'active'""",
         (event_id, person_id),
     ).fetchone()
     if row is None:

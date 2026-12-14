@@ -854,3 +854,57 @@ class TestCountingAnEventsFaces(unittest.TestCase):
         self.conn.commit()
         gallery = gallery_db.connect(self.db_path)
         self.assertEqual(gallery_db.event_face_count(gallery, self.event_id), 0)
+
+
+class TestHidingAPerson(unittest.TestCase):
+    """A clustering can put two people in one, and until that is fixed the
+    answer is to take that person out of the gallery."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.db_path = root / "index.db"
+        conn = index_db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        self.event_id, _ = index_db.ensure_scan_album(conn, "Gala", "reports/gala.json")
+        for pid in ("pgood", "pblob"):
+            conn.execute(
+                "INSERT INTO person (person_id, created_at) VALUES (?, ?)",
+                (pid, "2026-12-14T00:00:00+00:00"))
+            conn.execute(
+                """INSERT INTO person_event (person_id, event_id, photo_count, face_count)
+                   VALUES (?, ?, 2, 2)""", (pid, self.event_id))
+        conn.commit()
+        self.conn = conn
+
+    def set_status(self, person_id, status):
+        self.conn.execute(
+            "UPDATE person SET status = ? WHERE person_id = ?", (status, person_id))
+        self.conn.commit()
+        return gallery_db.connect(self.db_path)
+
+    def test_a_hidden_person_is_not_counted(self) -> None:
+        gallery = gallery_db.connect(self.db_path)
+        self.assertEqual(gallery_db.person_count(gallery, self.event_id), 2)
+        gallery = self.set_status("pblob", "hidden")
+        self.assertEqual(gallery_db.person_count(gallery, self.event_id), 1)
+
+    def test_a_hidden_person_is_not_in_the_gallery(self) -> None:
+        gallery = self.set_status("pblob", "hidden")
+        ids = [p["person_id"] for p in gallery_db.persons_for_event(gallery, self.event_id)]
+        self.assertEqual(ids, ["pgood"])
+
+    def test_a_hidden_persons_own_page_is_gone_too(self) -> None:
+        """Taking the link out of the gallery is not enough: the link people
+        already have is the one that matters."""
+        gallery = gallery_db.connect(self.db_path)
+        self.assertIsNotNone(gallery_db.person_detail(gallery, self.event_id, "pblob"))
+        gallery = self.set_status("pblob", "hidden")
+        self.assertIsNone(gallery_db.person_detail(gallery, self.event_id, "pblob"))
+
+    def test_putting_them_back_restores_the_page(self) -> None:
+        self.set_status("pblob", "hidden")
+        gallery = self.set_status("pblob", "active")
+        self.assertIsNotNone(gallery_db.person_detail(gallery, self.event_id, "pblob"))
+        self.assertEqual(gallery_db.person_count(gallery, self.event_id), 2)
