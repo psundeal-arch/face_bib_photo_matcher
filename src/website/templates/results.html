@@ -90,6 +90,9 @@
                 loading="lazy"
                 onerror="handleThumbnailError(this)"
               />
+              <div class="thumb-match-meta">
+                {{ item.match_summary }}{% if item.match_details %} ({{ item.match_details }}){% endif %}
+              </div>
               <a href="{{ item.download_url }}" target="_blank" rel="noopener noreferrer"
                  class="thumb-download" title="Download {{ item.image_name }}"
                  aria-label="Download {{ item.image_name }}">&#8681;</a>
@@ -105,9 +108,6 @@
                   The download button may not work. Please use the album/image info above to search for the image.
                 </p>
               </div>
-            </div>
-            <div class="thumb-match-meta">
-              {{ item.match_summary }}{% if item.match_details %} ({{ item.match_details }}){% endif %}
             </div>
           </article>
           {% endfor %}
