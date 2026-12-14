@@ -96,6 +96,7 @@ LATER_COLUMNS = (
     ("album", "unavailable_at", "TEXT"),
     ("person_event", "bib_support", "INTEGER"),
     ("person_event", "rep_json", "TEXT"),
+    ("face", "sharpness", "REAL"),
 )
 
 
@@ -111,6 +112,13 @@ def default_paths(db_arg: Optional[str], vectors_arg: Optional[str]) -> Tuple[Pa
     db_path = Path(db_arg) if db_arg else Path(DEFAULT_DB_NAME)
     vec_path = Path(vectors_arg) if vectors_arg else db_path.parent / DEFAULT_VECTORS_NAME
     return db_path, vec_path
+
+
+def _as_float(value) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def now_iso() -> str:
@@ -507,6 +515,7 @@ def write_images(
                     "face_ref": face.get("face_id"),
                     "face_hash": face_hash,
                     "det_score": face.get("det_score"),
+                    "sharpness": _as_float(face.get("sharpness")),
                     "bbox": (left, top, right, bottom),
                     "bibs": _bib_items(face.get("bib_numbers_near_face")),
                 }
@@ -523,13 +532,15 @@ def write_images(
             left, top, right, bottom = face["bbox"]
             cur = conn.execute(
                 """INSERT INTO face (photo_id, face_ref, face_hash, det_score,
-                                     bbox_l, bbox_t, bbox_r, bbox_b, emb_row)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                     sharpness, bbox_l, bbox_t, bbox_r, bbox_b,
+                                     emb_row)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     face["photo_id"],
                     face["face_ref"],
                     face["face_hash"],
                     face["det_score"],
+                    face["sharpness"],
                     left,
                     top,
                     right,

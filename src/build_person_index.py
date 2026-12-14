@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 
 from face_crops import FACE_CROP_THUMB, crop_for_face
+from face_quality import MIN_SHARPNESS, is_sharp_enough
 from photo_urls import photo_download_url, photo_preview_url, supports_face_crop
 
 DEFAULT_DET_MIN = 0.6
@@ -479,6 +480,117 @@ def give_bibs_to_owners(
     return changed
 
 
+# How alike a weak face must be to a person before it is hung on them. Within
+# one real person, members sit at 0.75 from their own centre on the median and
+# 0.55 at the 5th percentile (measured on the gala); between different people,
+# only 2% of pairs of centres reach 0.70. A weak face has a degraded vector, so
+# it will sit lower than a good one even against its rightful owner -- 0.55
+# therefore leaves some faces unattached rather than hanging them on a
+# stranger, which is the bias we want: a face nobody claims is still indexed
+# and still found by a search.
+DEFAULT_ATTACH_MIN = 0.55
+
+
+def load_sharpness(db_path: Path) -> Dict[Tuple[str, str], float]:
+    """What has been measured about each face, keyed the way a report is.
+
+    The measure lives in the index, because it needs the photograph; the
+    clustering reads a report. This is the join between them.
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            """SELECT p.source_url, f.face_hash, f.sharpness
+                 FROM face f JOIN photo p ON p.photo_id = f.photo_id
+                WHERE f.sharpness IS NOT NULL"""
+        ).fetchall()
+    finally:
+        conn.close()
+    return {(str(url), str(h)): float(s) for url, h, s in rows}
+
+
+def cluster_with_quality_gate(
+    faces: List[Dict[str, Any]],
+    embeddings: np.ndarray,
+    cosine_min: float,
+    min_samples: int,
+    sharpness: Dict[Tuple[str, str], float],
+    min_sharpness: float,
+    attach_min: float = DEFAULT_ATTACH_MIN,
+) -> Tuple[np.ndarray, Dict[str, int]]:
+    """Cluster on the faces worth clustering, then hang the rest on.
+
+    Only faces that hold enough detail may start or join a cluster. A face
+    with no detail is not a face of nobody -- it is a face we cannot read,
+    and letting it cluster does damage twice over: weak vectors resemble each
+    other, so they gather into one "person" who is nobody and pull a real
+    person in; and the ones that do not, settle into hundreds of two-face
+    people who can never be joined to their owner.
+
+    What they may still do is join a person they clearly belong to, at a
+    threshold far stricter than clustering uses. Anything that clears neither
+    bar stays out of the gallery -- but stays in the index, where a search
+    can still find it.
+    """
+    strong = np.array(
+        [
+            is_sharp_enough(
+                sharpness.get((f["source_url"], f.get("face_hash") or "")), min_sharpness
+            )
+            for f in faces
+        ],
+        dtype=bool,
+    )
+    stats = {
+        "faces": len(faces),
+        "strong": int(strong.sum()),
+        "weak": int((~strong).sum()),
+        "attached": 0,
+        "left_out": 0,
+    }
+    labels = np.full(len(faces), -1, dtype=np.int64)
+    if not strong.any():
+        return labels, stats
+
+    strong_idx = np.flatnonzero(strong)
+    labels[strong_idx] = dbscan_cosine(
+        embeddings[strong_idx], cosine_min=cosine_min, min_samples=min_samples
+    )
+
+    weak_idx = np.flatnonzero(~strong)
+    if weak_idx.size == 0:
+        return labels, stats
+
+    # One centre per cluster, then every weak face against every centre.
+    centres: Dict[int, np.ndarray] = {}
+    for label in set(int(v) for v in labels[strong_idx] if v >= 0):
+        members = strong_idx[labels[strong_idx] == label]
+        centre = embeddings[members].mean(axis=0)
+        norm = float(np.linalg.norm(centre))
+        if norm > 0:
+            centres[label] = centre / norm
+    if not centres:
+        stats["left_out"] = int(weak_idx.size)
+        return labels, stats
+
+    order = sorted(centres)
+    C = np.vstack([centres[label] for label in order])
+    W = embeddings[weak_idx]
+    norms = np.linalg.norm(W, axis=1, keepdims=True)
+    W = W / np.where(norms > 0, norms, 1.0)
+    sims = W @ C.T
+    best = sims.argmax(axis=1)
+    for row, face_idx in enumerate(weak_idx):
+        if float(sims[row, best[row]]) >= attach_min:
+            labels[face_idx] = order[int(best[row])]
+            stats["attached"] += 1
+        else:
+            stats["left_out"] += 1
+    return labels, stats
+
+
 def build_persons(
     faces: List[Dict[str, Any]],
     labels: np.ndarray,
@@ -715,14 +827,30 @@ def build_person_index(
     min_face_px: int = DEFAULT_MIN_FACE_PX,
     bib_pattern: Optional[str] = None,
     division_rules: Optional[List[Tuple[str, str]]] = None,
+    sharpness: Optional[Dict[Tuple[str, str], float]] = None,
+    min_sharpness: float = MIN_SHARPNESS,
+    attach_min: float = DEFAULT_ATTACH_MIN,
 ) -> Dict[str, Any]:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     faces = collect_faces(report, det_min=det_min, min_face_px=min_face_px, bib_pattern=bib_pattern, division_rules=division_rules)
 
     bib_merges = 0
+    gate: Dict[str, int] = {}
     if faces:
         embeddings = np.vstack([f["embedding"] for f in faces])
-        labels = dbscan_cosine(embeddings, cosine_min=cosine_min, min_samples=min_samples)
+        if sharpness:
+            labels, gate = cluster_with_quality_gate(
+                faces, embeddings, cosine_min=cosine_min, min_samples=min_samples,
+                sharpness=sharpness, min_sharpness=min_sharpness, attach_min=attach_min,
+            )
+            print(
+                f"  quality gate: {gate['strong']} faces clear enough to cluster, "
+                f"{gate['weak']} too weak -- {gate['attached']} of those hung on "
+                f"a person, {gate['left_out']} left out",
+                flush=True,
+            )
+        else:
+            labels = dbscan_cosine(embeddings, cosine_min=cosine_min, min_samples=min_samples)
         if bib_merge:
             labels, bib_merges = merge_clusters_by_bib(faces, labels, embeddings)
     else:
@@ -757,7 +885,10 @@ def build_person_index(
             "min_face_px": min_face_px,
             "bib_pattern": bib_pattern,
             "division_rules": division_rules,
+            "min_sharpness": min_sharpness if sharpness else None,
+            "attach_min": attach_min if sharpness else None,
         },
+        "quality_gate": gate or None,
         "person_count": len(persons),
         "faces_considered": len(faces),
         "faces_clustered": clustered,
@@ -931,7 +1062,14 @@ def run(
     bib_merge: bool = True,
     min_face_px: int = DEFAULT_MIN_FACE_PX,
     bib_pattern: Optional[str] = None,
+    sharpness_db: Optional[Path] = None,
+    min_sharpness: float = MIN_SHARPNESS,
+    attach_min: float = DEFAULT_ATTACH_MIN,
 ) -> int:
+    sharpness: Dict[Tuple[str, str], float] = {}
+    if sharpness_db is not None:
+        sharpness = load_sharpness(sharpness_db)
+        print(f"  {len(sharpness)} faces have been measured for detail", flush=True)
     report_files: List[Path] = []
     for path in paths:
         if path.is_dir():
@@ -967,6 +1105,9 @@ def run(
             min_face_px=min_face_px,
             bib_pattern=bib_pattern,
             division_rules=division_rules,
+            sharpness=sharpness,
+            min_sharpness=min_sharpness,
+            attach_min=attach_min,
         )
         merge_out.parent.mkdir(parents=True, exist_ok=True)
         tmp = merge_out.with_suffix(".tmp")
@@ -992,6 +1133,9 @@ def run(
                 min_face_px=min_face_px,
                 bib_pattern=bib_pattern,
                 division_rules=division_rules,
+                sharpness=sharpness,
+                min_sharpness=min_sharpness,
+                attach_min=attach_min,
             )
         except Exception as exc:
             print(f"ERROR: failed to process {report_path.name}: {exc}")
@@ -1049,6 +1193,23 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
             "person photographed at several locations is one card instead of one per album"
         ),
     )
+    parser.add_argument(
+        "--sharpness-db",
+        default=None,
+        help=(
+            "index.db holding the measured detail of each face. Given one, a face "
+            "too weak to read may join a person it clearly belongs to but may not "
+            "start one of its own"
+        ),
+    )
+    parser.add_argument(
+        "--min-sharpness", type=float, default=MIN_SHARPNESS,
+        help="below this, a face may not start a person (see face_quality.py)",
+    )
+    parser.add_argument(
+        "--attach-min", type=float, default=DEFAULT_ATTACH_MIN,
+        help="how alike a weak face must be to a person before it is hung on them",
+    )
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -1065,6 +1226,9 @@ def main() -> int:
         bib_merge=not args.no_bib_merge,
         min_face_px=args.min_face_px,
         bib_pattern=args.bib_pattern,
+        sharpness_db=Path(args.sharpness_db) if args.sharpness_db else None,
+        min_sharpness=args.min_sharpness,
+        attach_min=args.attach_min,
     )
 
 

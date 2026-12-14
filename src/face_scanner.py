@@ -21,6 +21,7 @@ except Exception:  # pragma: no cover - runtime dependency guard
 
 import numpy as np
 
+import face_quality
 from image_io import decode_image_bgr, heif_available, load_image_bgr  # noqa: F401
 
 try:
@@ -558,6 +559,9 @@ def process_image_bgr(
             # Kept so face-crop thumbnails can be derived later without
             # re-downloading and re-detecting the photo.
             "bbox": [left, top, right, bottom],
+            # How much detail this face holds. Measured here, while the
+            # decoded image is in hand -- afterwards it costs a download.
+            "sharpness": face_quality.sharpness_of(bgr, (left, top, right, bottom)),
         }
 
         if enable_bib_ocr:

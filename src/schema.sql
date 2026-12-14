@@ -100,6 +100,11 @@ CREATE TABLE IF NOT EXISTS face (
   face_ref  TEXT,
   face_hash TEXT NOT NULL,
   det_score REAL,
+  -- Variance of the Laplacian over a 112x112 crop of this face: how much
+  -- detail it holds. Null for faces scanned before the measure existed.
+  -- See face_quality.py -- a low value means a face on a projection screen
+  -- or in a blurred background, which must not start a person of its own.
+  sharpness REAL,
   -- Null for the 54% of faces scanned before bboxes were persisted; those fall
   -- back to re-detecting when a crop is needed.
   bbox_l    INTEGER,
