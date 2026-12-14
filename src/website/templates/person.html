@@ -31,8 +31,9 @@
           {% if person.moment_count and person.moment_count < person.photos|length %}
           <p class="results-burst-note">
             Shots taken within seconds are stacked &mdash; {{ person.photos|length }}
-            photos in {{ person.moment_count }} cards. Picking a card picks every
-            frame in it, and a download gives you all of them.
+            photos in {{ person.moment_count }} cards. Only the photo you see is
+            picked; a stacked card has <strong>Pick all</strong> to take the whole
+            burst, and <strong>+N</strong> opens it.
           </p>
           <label class="results-select-all">
             <input type="checkbox" id="showEveryFrame" />
@@ -74,9 +75,15 @@
                  data-moment="{{ item.moment }}"{{ ' hidden' | safe if item.extra else '' }}>
           <div class="thumb-link">
             <label class="thumb-select">
-              <input type="checkbox" class="thumb-select-checkbox" data-photo-index="{{ loop.index0 }}" data-moment="{{ item.moment }}" checked />
-              {% if folded %}Pick all {{ item.moment_size }}{% else %}Pick{% endif %}
+              <input type="checkbox" class="thumb-select-checkbox" data-photo-index="{{ loop.index0 }}" data-moment="{{ item.moment }}"{{ '' if item.extra else ' checked' }} />
+              Pick
             </label>
+            {% if folded %}
+            <label class="thumb-select thumb-select-whole-burst">
+              <input type="checkbox" class="thumb-burst-all" data-moment="{{ item.moment }}" />
+              Pick all {{ item.moment_size }}
+            </label>
+            {% endif %}
             {% if folded %}
             <button type="button" class="thumb-burst-badge" data-open-moment="{{ item.moment }}"
                     title="{{ item.moment_size }} shots within a few seconds -- click to open">
@@ -190,12 +197,14 @@
             el.checked = checked;
           });
           selectAllEl.indeterminate = false;
+          Object.keys(pickByMoment).forEach(refreshBurstState);
           refreshSelectAllState();
         });
 
         // A burst is one card with the rest of its frames folded behind it.
-        // Ticking that card has to mean the whole burst, or a download would
-        // quietly leave out the frames nobody could see to tick.
+        // Ticking that card means that one photograph -- the one you can
+        // actually see. The whole burst is its own tick, so thirty files
+        // never arrive because somebody ticked one picture.
         var pickByMoment = {};
         pickEls.forEach(function (el) {
           var moment = el.getAttribute("data-moment");
@@ -203,25 +212,40 @@
           (pickByMoment[moment] = pickByMoment[moment] || []).push(el);
         });
 
+        var burstEls = Array.from(document.querySelectorAll(".thumb-burst-all"));
+
+        function refreshBurstState(moment) {
+          var burst = burstEls.filter(function (el) {
+            return el.getAttribute("data-moment") === moment;
+          })[0];
+          if (!burst) return;
+          var frames = pickByMoment[moment] || [];
+          var picked = frames.filter(function (el) {
+            return el.checked;
+          }).length;
+          burst.checked = picked === frames.length;
+          burst.indeterminate = picked > 0 && picked < frames.length;
+        }
+
+        burstEls.forEach(function (burst) {
+          burst.addEventListener("change", function () {
+            var moment = burst.getAttribute("data-moment");
+            (pickByMoment[moment] || []).forEach(function (el) {
+              el.checked = burst.checked;
+            });
+            burst.indeterminate = false;
+            refreshSelectAllState();
+          });
+        });
+
         pickEls.forEach(function (el) {
           el.addEventListener("change", function () {
-            var moment = el.getAttribute("data-moment");
-            var card = el.closest(".thumb-card");
-            var leads = card && !card.classList.contains("thumb-card-extra");
-            if (leads && moment !== null && !allFramesShown()) {
-              pickByMoment[moment].forEach(function (other) {
-                other.checked = el.checked;
-              });
-            }
+            refreshBurstState(el.getAttribute("data-moment"));
             refreshSelectAllState();
           });
         });
 
         var showEveryFrameEl = document.getElementById("showEveryFrame");
-
-        function allFramesShown() {
-          return !!(showEveryFrameEl && showEveryFrameEl.checked);
-        }
 
         function setMomentOpen(moment, open) {
           document
@@ -249,6 +273,9 @@
           });
         }
 
+        // On arrival a stack has its one shown frame ticked and the rest not,
+        // so its "Pick all" reads as partly picked rather than as empty.
+        Object.keys(pickByMoment).forEach(refreshBurstState);
         refreshSelectAllState();
 
         form.addEventListener("submit", async function (event) {
