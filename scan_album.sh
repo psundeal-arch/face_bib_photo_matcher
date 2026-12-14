@@ -2,7 +2,9 @@
 # Scan one album's URL list and build its people index.
 #
 # Usage: [EVENT_LABEL="<race>"] ./scan_album.sh <reports_dir>/<name>.urls.json [workers]
-#   writes into index.db, then <reports_dir>/<name>.json and <name>.persons.json
+#   writes into index.db, then <reports_dir>/<name>.json and <name>.persons.json,
+#   and finally imports those people into the database, which is what the site
+#   reads. A gallery that is only a sidecar file is invisible to the site.
 #
 # EVENT_LABEL is which event the photos belong to, and must match the label in
 # config.yaml's race_reports. Several albums of one race (the Redmond locations)
@@ -43,6 +45,35 @@ grep -q '"summary"' "$PART" 2>/dev/null || { echo "[$(date -Is)] scan did not fi
 mv "$PART" "$REPORT"
 
 echo "[$(date -Is)] building people index"
+SIDECAR="${REPORT%.json}.persons.json"
+PREVIOUS=""
+if [ -f "$SIDECAR" ]; then
+  # Keep a copy: the import reads it to hand the same person ids back out, so
+  # that bookmarks and shared links survive a re-clustering.
+  PREVIOUS="$(mktemp)"
+  cp "$SIDECAR" "$PREVIOUS"
+fi
+
 .venv/bin/python src/build_person_index.py "$DIR/" --face-crops --provider cpu --min-samples 2 2>&1 \
   | grep -E 'ignoring|owners|merges|persons \('
+
+# Where this event's gallery is built. A race photographed at several
+# locations has a merged sidecar elsewhere (publish_merged.sh), and importing
+# this one album's people would add a second, overlapping set of people to
+# the same event.
+GALLERY_DIR="$(.venv/bin/python src/event_gallery_dir.py "${EVENT_LABEL:-}")"
+
+if [ -z "${EVENT_LABEL:-}" ]; then
+  echo "[$(date -Is)] no EVENT_LABEL, so these people stay in the sidecar only"
+elif [ -n "$GALLERY_DIR" ] && [ "${GALLERY_DIR%/}" != "${DIR%/}" ]; then
+  echo "[$(date -Is)] $EVENT_LABEL's gallery comes from $GALLERY_DIR; run publish_merged.sh"
+else
+  echo "[$(date -Is)] importing people into index.db"
+  .venv/bin/python src/index_db.py ingest-persons "$SIDECAR" \
+    --event-label "$EVENT_LABEL" \
+    ${PREVIOUS:+--inherit-ids "$PREVIOUS"} 2>&1 | tail -3
+fi
+
+if [ -n "$PREVIOUS" ]; then rm -f "$PREVIOUS"; fi
+
 echo "[$(date -Is)] album ready: $REPORT"
