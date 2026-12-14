@@ -622,6 +622,15 @@ def sanitize_zip_entry_name(
 
 
 def download_url_with_name(url: str, timeout_seconds: int = 20) -> tuple[bytes, str]:
+    # A Drive photograph is addressed by our own route, which is a path and
+    # not something urlopen can fetch. Without this the ZIP button failed
+    # every Drive photo and handed the visitor an archive of nothing but an
+    # error report.
+    file_id = _drive_id_from_any(url)
+    if file_id:
+        import drive_source
+
+        return drive_source.default_client().download(file_id), ""
     req = Request(url, headers={"User-Agent": "face-bib-photo-matcher/1.0"})
     with urlopen(req, timeout=timeout_seconds) as resp:  # nosec B310
         header_name = filename_from_content_disposition(resp.headers.get("Content-Disposition"))
@@ -886,7 +895,9 @@ def _drive_id_from_any(url: str) -> str:
     """The Drive file id, from either a Drive URL or our own /photo link."""
     if not isinstance(url, str):
         return ""
-    if url.startswith("/photo?"):
+    # Written relative so it survives the site's path prefix; older rows and
+    # older sidecars hold the absolute form.
+    if url.startswith("photo?") or url.startswith("/photo?") or "/photo?" in url:
         return parse_qs(urlparse(url).query).get("id", [""])[0]
     return drive_file_id(url)
 

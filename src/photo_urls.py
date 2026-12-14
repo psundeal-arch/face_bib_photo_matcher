@@ -51,10 +51,18 @@ def drive_file_id(url: str) -> str:
     return match.group(1) or match.group(2) or ""
 
 
+# Our own route, written the way every other link on these pages is: without
+# a leading slash. The site is served under a path prefix (/albums/), so an
+# absolute path leaves that prefix behind and the request never reaches the
+# application -- which is what turned a Drive album into a page of broken
+# tiles while every URL answered perfectly well on the server itself.
+PHOTO_ROUTE = "photo"
+
+
 def photo_preview_url(source_url: str) -> str:
     """A smaller image suitable for grid thumbnails."""
     if is_google_drive(source_url):
-        return f"/photo?id={drive_file_id(source_url)}&size=preview"
+        return f"{PHOTO_ROUTE}?id={drive_file_id(source_url)}&size=preview"
     if is_runsignup_photo(source_url):
         return source_url.replace("/large_v3/", "/thumbs_v3/")
     if is_google_photo(source_url):
@@ -65,7 +73,7 @@ def photo_preview_url(source_url: str) -> str:
 def photo_download_url(source_url: str) -> str:
     """The best full-resolution image for download."""
     if is_google_drive(source_url):
-        return f"/photo?id={drive_file_id(source_url)}&size=full"
+        return f"{PHOTO_ROUTE}?id={drive_file_id(source_url)}&size=full"
     if is_runsignup_photo(source_url):
         return source_url  # large_v3 is the highest public size
     if is_google_photo(source_url):
