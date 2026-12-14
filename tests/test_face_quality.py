@@ -33,20 +33,29 @@ class TestMeasuringAFace(unittest.TestCase):
         self.assertGreater(detailed, face_quality.MIN_SHARPNESS)
         self.assertLess(flat, face_quality.MIN_SHARPNESS)
 
-    def test_a_big_face_and_a_small_one_are_judged_the_same_way(self) -> None:
+    def test_the_same_face_photographed_larger_reads_about_the_same(self) -> None:
         """Sharpness must mean detail, not pixel count, or every face in a
         group photograph fails for being small."""
         import cv2
 
-        small = np.zeros((200, 200, 3), dtype=np.uint8)
-        small[40:90, 40:90] = _sharp_face(50)
-        big = np.zeros((900, 900, 3), dtype=np.uint8)
-        big[100:500, 100:500] = cv2.resize(
-            small[40:90, 40:90], (400, 400), interpolation=cv2.INTER_NEAREST)
-        a = face_quality.sharpness_of(small, (40, 40, 90, 90))
-        b = face_quality.sharpness_of(big, (100, 100, 500, 500))
+        face = _sharp_face(220)
+        small_canvas = np.zeros((400, 400, 3), dtype=np.uint8)
+        small_canvas[40:260, 40:260] = face
+        big_canvas = np.zeros((1200, 1200, 3), dtype=np.uint8)
+        big_canvas[100:1100, 100:1100] = cv2.resize(
+            face, (1000, 1000), interpolation=cv2.INTER_LINEAR)
+        a = face_quality.sharpness_of(small_canvas, (40, 40, 260, 260))
+        b = face_quality.sharpness_of(big_canvas, (100, 100, 1100, 1100))
         self.assertGreater(min(a, b), face_quality.MIN_SHARPNESS)
         self.assertLess(abs(a - b) / max(a, b), 0.5)
+
+    def test_a_small_face_is_never_enlarged_to_be_judged(self) -> None:
+        """Enlarging invents pixels, and the variance of invented pixels
+        says more about the interpolation than about the face."""
+        flat = np.zeros((300, 300, 3), dtype=np.uint8)
+        flat[50:110, 50:110] = _washed_out(60)
+        self.assertLess(face_quality.sharpness_of(flat, (50, 50, 110, 110)),
+                        face_quality.MIN_SHARPNESS)
 
     def test_a_box_outside_the_picture_is_clipped_not_crashed(self) -> None:
         canvas = _sharp_face(200)
@@ -71,5 +80,6 @@ class TestAFaceNobodyHasMeasured(unittest.TestCase):
         self.assertFalse(face_quality.is_sharp_enough(3.0))
 
     def test_the_bar_can_be_moved(self) -> None:
-        self.assertTrue(face_quality.is_sharp_enough(12.0))
-        self.assertFalse(face_quality.is_sharp_enough(12.0, minimum=20.0))
+        value = face_quality.MIN_SHARPNESS + 2.0
+        self.assertTrue(face_quality.is_sharp_enough(value))
+        self.assertFalse(face_quality.is_sharp_enough(value, minimum=value * 2))

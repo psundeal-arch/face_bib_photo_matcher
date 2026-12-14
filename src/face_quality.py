@@ -16,17 +16,18 @@ crop -- the standard cheap focus measure. It is deliberately computed on a
 112x112 resize so that a big face and a small one are judged on the detail
 they hold, not on how many pixels they happen to span.
 
-Measured on the gala (1,407 faces sampled from 300 photographs), the two
-populations separate with a gap between them:
+Measured on the gala -- all 47,030 faces, not a sample:
 
-      0-5     11.0%  all unusable: the projection screen, smears
-      5-10     4.1%  mostly screen faces and blown-out highlights
-     10-20     5.5%  mixed: dark but real faces, and one hand
-     20-40     8.7%  real, recognisable people
-     40+        70%  clean
+      0-10    6.7%  nothing usable: faces on the projection screen, smears
+     10-20    1.9%  still the screen, with the odd badly underexposed face
+     20-40    3.2%  mixed: real people appear, and screen faces still do
+     40+       88%  real faces, almost without exception
 
-so MIN_SHARPNESS sits at 10, where almost everything below is screen or
-smear and real faces have not yet started to appear.
+so MIN_SHARPNESS sits at 20, the point below which nothing real has yet
+appeared. It is a bar on starting a person, not on being remembered: a
+face below it is still indexed, still searchable, and may still be hung
+on a person it plainly belongs to.
+
 """
 from __future__ import annotations
 
@@ -42,10 +43,17 @@ except ImportError:  # pragma: no cover - the website does not need OpenCV
 # Below this, a face is not allowed to start a person of its own. It is still
 # indexed, still searchable, and can still be attached to a person it clearly
 # belongs to -- the gate is on seeding a cluster, not on remembering the face.
-MIN_SHARPNESS = 10.0
+MIN_SHARPNESS = 20.0
 
-# The crop every face is judged at, so that sharpness means the same thing
-# for a face 40 pixels wide and one 400 wide.
+# The largest crop a face is judged at, so a 400-pixel face and a 112-pixel
+# one are judged on the detail they hold rather than on how many pixels they
+# span. A smaller face is measured at its own size and never enlarged:
+# enlarging invents pixels, and the variance of invented pixels says more
+# about the interpolation than about the face. (cv2's INTER_AREA, correct for
+# shrinking, degenerates to nearest-neighbour when it enlarges -- it hands
+# back block edges, which read as detail. Measured against the honest method
+# on the same 1,407 faces, that inflated small faces by up to five times and
+# moved one face in twenty across the bar.)
 JUDGE_SIZE = 112
 
 
@@ -66,8 +74,16 @@ def sharpness_of(image, bbox: Optional[Sequence[float]]) -> Optional[float]:
     crop = image[top:bottom, left:right]
     if crop.size == 0:
         return None
-    small = cv2.resize(crop, (JUDGE_SIZE, JUDGE_SIZE), interpolation=cv2.INTER_AREA)
-    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    longest = max(crop.shape[0], crop.shape[1])
+    if longest > JUDGE_SIZE:
+        scale = JUDGE_SIZE / float(longest)
+        crop = cv2.resize(
+            crop,
+            (max(1, int(round(crop.shape[1] * scale))),
+             max(1, int(round(crop.shape[0] * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    grey = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
     return float(cv2.Laplacian(grey, cv2.CV_64F).var())
 
 

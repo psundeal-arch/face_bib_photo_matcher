@@ -624,6 +624,39 @@ def refresh_album_rows(conn: sqlite3.Connection, album_id: int) -> None:
     )
 
 
+def _unhide_a_regrouped_person(conn: sqlite3.Connection, person_id: str) -> int:
+    """A person hidden by hand is shown again once they are a different person.
+
+    Hiding is a statement about a particular grouping of faces -- "these are
+    not one person". A clustering run again hands the same ids out to the
+    groupings it finds, so that bookmarks survive; what it hands back under
+    an id is not what was judged. Carrying the judgement over would hide
+    whoever inherits the id, which is how a 730-photograph person went
+    missing from the gallery.
+
+    So the hide is lifted and said out loud, rather than left to work
+    silently on somebody it was never about.
+    """
+    row = conn.execute(
+        "SELECT status FROM person WHERE person_id = ?", (person_id,)
+    ).fetchone()
+    if row is None or str(row["status"] or "active") == "active":
+        return 0
+    was = str(row["status"])
+    conn.execute(
+        "UPDATE person SET status = 'active' WHERE person_id = ?", (person_id,)
+    )
+    conn.execute(
+        "INSERT INTO identity_edit (ts, action, payload_json) VALUES (?, ?, ?)",
+        (now_iso(), "status:active",
+         json.dumps({"person_id": person_id, "was": was,
+                     "why": "re-clustered: this id now holds a different "
+                            "grouping, so the earlier judgement no longer "
+                            "applies to it"}, ensure_ascii=False)),
+    )
+    return 1
+
+
 def cmd_set_person(conn: sqlite3.Connection, args) -> int:
     """Hide one person, or put them back.
 
@@ -830,7 +863,7 @@ def ingest_persons(
         clear_auto_links(conn, event_id)
 
     stats = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0,
-             "inherited": 0, "retired": 0}
+             "inherited": 0, "retired": 0, "unhidden": 0}
     kept_ids: set = set()
     for person in persons:
         if not isinstance(person, dict):
@@ -847,6 +880,7 @@ def ingest_persons(
             "INSERT OR IGNORE INTO person (person_id, created_at) VALUES (?, ?)",
             (person_id, now_iso()),
         )
+        stats["unhidden"] += _unhide_a_regrouped_person(conn, person_id)
 
         linked = 0
         for photo in person.get("photos") or []:
@@ -998,7 +1032,7 @@ def cmd_ingest_persons(args: argparse.Namespace, conn: sqlite3.Connection) -> in
         return 1
     event_id = upsert_event(conn, args.event_label)
     total = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0,
-             "inherited": 0, "retired": 0}
+             "inherited": 0, "retired": 0, "unhidden": 0}
     inherit_from = Path(args.inherit_ids) if getattr(args, "inherit_ids", "") else None
     if inherit_from and len(sidecars) > 1:
         print("--inherit-ids takes one sidecar at a time")
@@ -1033,6 +1067,12 @@ def cmd_ingest_persons(args: argparse.Namespace, conn: sqlite3.Connection) -> in
         print(
             f"  {total['inherited']} of {total['persons']} kept the id they already "
             f"had (links stay valid)"
+        )
+    if total["unhidden"]:
+        print(
+            f"  {total['unhidden']} people hidden by hand are shown again: this "
+            f"clustering gave their ids to different groupings, which the earlier "
+            f"judgement was not about"
         )
     print(f"{args.event_label!r}: {total['persons']} persons, {total['faces']} faces linked")
     return 0

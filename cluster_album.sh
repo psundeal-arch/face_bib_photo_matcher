@@ -27,8 +27,19 @@ if [ -f "$SIDECAR" ]; then
   cp "$SIDECAR" "$PREVIOUS"
 fi
 
-.venv/bin/python src/build_person_index.py "$DIR/" --face-crops --provider cpu --min-samples 2 2>&1 \
-  | grep -E 'ignoring|owners|merges|persons \('
+# --sharpness-db lets the clustering see how much detail each face holds, so
+# that a face with none -- one on a projection screen, one lost in a blurred
+# background -- cannot start a person of its own. Faces nobody has measured
+# are unaffected, so this is safe on every album.
+#
+# MIN_SAMPLES is how many faces must agree before they are a person. Two is
+# right where a bib number can confirm a pair; at an evening with no numbers
+# and a slideshow running it produced 419 two-face "people" out of 812, so
+# the gala uses 4. Measured there: 812 people -> 321, while the faces
+# actually shown fell by only 2.7%.
+.venv/bin/python src/build_person_index.py "$DIR/" --face-crops --provider cpu \
+  --min-samples "${MIN_SAMPLES:-2}" --sharpness-db index.db 2>&1 \
+  | grep -E 'ignoring|owners|merges|quality gate|persons \('
 
 # Where this event's gallery is built. A race photographed at several
 # locations has a merged sidecar elsewhere (publish_merged.sh), and importing

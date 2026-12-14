@@ -908,3 +908,67 @@ class TestHidingAPerson(unittest.TestCase):
         gallery = self.set_status("pblob", "active")
         self.assertIsNotNone(gallery_db.person_detail(gallery, self.event_id, "pblob"))
         self.assertEqual(gallery_db.person_count(gallery, self.event_id), 2)
+
+
+class TestAHideDoesNotOutliveItsGrouping(unittest.TestCase):
+    """Hiding says "these faces are not one person". A clustering run again
+    hands the same ids to whatever groupings it finds, so that bookmarks
+    survive -- and the id can come back holding somebody else entirely."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.db_path = root / "index.db"
+        self.store = VectorStore(root / "embeddings.f32")
+        self.conn = index_db.open_db(self.db_path)
+        self.addCleanup(self.conn.close)
+        self.event_id, album_id = index_db.ensure_scan_album(
+            self.conn, "Gala", "reports/gala.json")
+        index_db.write_images(self.conn, self.store, album_id, [
+            {"source_url": f"https://lh3/pw/p{i}", "image_name": f"{i}.jpg", "status": "ok",
+             "faces": [{"face_hash": f"h{i}", "det_score": 0.9,
+                        "bbox": {"left": 1, "top": 1, "right": 9, "bottom": 9},
+                        "embedding": [0.1 * (i + 1)] * 512}]}
+            for i in range(3)
+        ])
+        self.conn.commit()
+
+    def sidecar(self, path, photos):
+        payload = {"persons": [{"person_id": "pblob", "photos": [
+            {"source_url": f"https://lh3/pw/p{i}", "face_hash": f"h{i}"} for i in photos]}]}
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_a_hidden_id_handed_to_a_new_grouping_is_shown_again(self) -> None:
+        root = Path(self.tmp.name)
+        index_db.ingest_persons(
+            self.conn, self.sidecar(root / "a.persons.json", [0, 1]), self.event_id)
+        self.conn.execute("UPDATE person SET status = 'hidden' WHERE person_id = 'pblob'")
+        self.conn.commit()
+
+        gallery = gallery_db.connect(self.db_path)
+        self.assertIsNone(gallery_db.person_detail(gallery, self.event_id, "pblob"))
+
+        # Clustered again; the same id, a different set of faces.
+        stats = index_db.ingest_persons(
+            self.conn, self.sidecar(root / "b.persons.json", [1, 2]), self.event_id)
+        self.assertEqual(stats["unhidden"], 1)
+
+        gallery = gallery_db.connect(self.db_path)
+        self.assertIsNotNone(
+            gallery_db.person_detail(gallery, self.event_id, "pblob"),
+            "whoever holds the id now was never the one judged")
+
+    def test_lifting_the_hide_is_written_down(self) -> None:
+        root = Path(self.tmp.name)
+        index_db.ingest_persons(
+            self.conn, self.sidecar(root / "a.persons.json", [0, 1]), self.event_id)
+        self.conn.execute("UPDATE person SET status = 'hidden' WHERE person_id = 'pblob'")
+        self.conn.commit()
+        index_db.ingest_persons(
+            self.conn, self.sidecar(root / "b.persons.json", [1, 2]), self.event_id)
+
+        actions = [r["action"] for r in self.conn.execute(
+            "SELECT action FROM identity_edit ORDER BY id")]
+        self.assertIn("status:active", actions)
