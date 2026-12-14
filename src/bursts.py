@@ -127,3 +127,41 @@ def group_into_moments(photos: Sequence[Dict[str, Any]]) -> List[List[int]]:
         lead = pick_representative(photos, group)
         ordered.append([lead] + [i for i in group if i != lead])
     return ordered
+
+
+def newest_first(photos: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Newest first, with the undated keeping the order they arrived in.
+
+    A RunSignup race records no times at all, and a search page's own order
+    is its relevance. Sorting those to the back by their missing date would
+    throw that away, so they fall in behind instead.
+    """
+    dated = [p for p in photos if _when(p) is not None]
+    undated = [p for p in photos if _when(p) is None]
+    dated.sort(key=lambda p: _when(p), reverse=True)  # stable: ties keep order
+    return dated + undated
+
+
+def fold_into_cards(photos: Sequence[Dict[str, Any]]):
+    """The page's list, with each burst behind one card.
+
+    Returns the same photographs, none added and none dropped, each marked
+    with the moment it belongs to; the frame that leads a moment carries
+    `moment_size`, and the ones folded behind it carry `extra`. Also returns
+    how many moments there are, which is how many cards the page shows.
+    """
+    moments = group_into_moments(photos)
+    folded: List[Dict[str, Any]] = []
+    for number, group in enumerate(moments):
+        for place, index in enumerate(group):
+            photo = photos[index]
+            photo["moment"] = number
+            if place == 0:
+                if len(group) > 1:
+                    photo["moment_size"] = len(group)
+            else:
+                # A frame the page keeps but shows no card for: still picked
+                # over, still downloadable, just behind its moment.
+                photo["extra"] = True
+            folded.append(photo)
+    return folded, len(moments)

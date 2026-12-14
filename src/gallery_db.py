@@ -163,6 +163,7 @@ def _faces_of_photos(
     page counts on it.
     """
     out: Dict[int, sqlite3.Row] = {}
+    sharpness = _sharpness_column(conn)
     ids = sorted({int(i) for i in photo_ids})
     for chunk_start in range(0, len(ids), 500):
         chunk = ids[chunk_start : chunk_start + 500]
@@ -170,6 +171,8 @@ def _faces_of_photos(
         for row in conn.execute(
             f"""SELECT f.face_id, f.face_ref, f.face_hash, f.emb_row, p.photo_id,
                        p.source_url, p.file_name, p.media_index,
+                       p.taken_at, p.album_id, {sharpness} AS sharpness,
+                       f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b,
                        a.title AS album_title, a.source_url AS album_url, a.report_file
                   FROM face f
                   JOIN photo p ON p.photo_id = f.photo_id
@@ -188,7 +191,10 @@ def _photo_context(conn: sqlite3.Connection, photo_id: int) -> Optional[sqlite3.
     return conn.execute(
         """SELECT NULL AS face_ref, NULL AS face_hash, NULL AS emb_row, p.photo_id,
                   p.source_url,
-                  p.file_name, p.media_index, a.title AS album_title,
+                  p.file_name, p.media_index, p.taken_at, p.album_id,
+                  NULL AS sharpness, NULL AS bbox_l, NULL AS bbox_t,
+                  NULL AS bbox_r, NULL AS bbox_b,
+                  a.title AS album_title,
                   a.source_url AS album_url, a.report_file
              FROM photo p
              JOIN album a ON a.album_id = p.album_id
@@ -201,6 +207,7 @@ def _photo_context(conn: sqlite3.Connection, photo_id: int) -> Optional[sqlite3.
 def _face_context(conn: sqlite3.Connection, face_ids: Iterable[int]) -> Dict[int, sqlite3.Row]:
     """Photo and album details for a set of faces, in one query per batch."""
     out: Dict[int, sqlite3.Row] = {}
+    sharpness = _sharpness_column(conn)
     ids = [int(i) for i in face_ids]
     for chunk_start in range(0, len(ids), 500):
         chunk = ids[chunk_start : chunk_start + 500]
@@ -208,6 +215,8 @@ def _face_context(conn: sqlite3.Connection, face_ids: Iterable[int]) -> Dict[int
         for row in conn.execute(
             f"""SELECT f.face_id, f.face_ref, f.face_hash, f.emb_row, p.photo_id,
                        p.source_url, p.file_name, p.media_index,
+                       p.taken_at, p.album_id, {sharpness} AS sharpness,
+                       f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b,
                        a.title AS album_title, a.source_url AS album_url, a.report_file
                   FROM face f
                   JOIN photo p ON p.photo_id = f.photo_id
@@ -218,6 +227,16 @@ def _face_context(conn: sqlite3.Connection, face_ids: Iterable[int]) -> Dict[int
         ):
             out[int(row["face_id"])] = row
     return out
+
+
+def _sharpness_column(conn: sqlite3.Connection) -> str:
+    """`f.sharpness` where the database has it, otherwise a literal NULL.
+
+    The column arrived later and is added on the next write-open; a read-only
+    site has to keep serving until then.
+    """
+    names = {r["name"] for r in conn.execute("PRAGMA table_info(face)")}
+    return "f.sharpness" if "sharpness" in names else "NULL"
 
 
 def _match_record(row: sqlite3.Row, **flags: Any) -> Dict[str, Any]:
@@ -235,6 +254,15 @@ def _match_record(row: sqlite3.Row, **flags: Any) -> Dict[str, Any]:
         "hash_match": False,
         "embedding_match": False,
         "embedding_distance": None,
+        # What it takes to tell one burst from the next, carried through so
+        # the results page can fold them the way a person's page does.
+        "album_id": _column(row, "album_id"),
+        "taken_at": _column(row, "taken_at"),
+        "face_sharpness": _column(row, "sharpness"),
+        "face_left": _column(row, "bbox_l"),
+        "face_top": _column(row, "bbox_t"),
+        "face_right": _column(row, "bbox_r"),
+        "face_bottom": _column(row, "bbox_b"),
     }
     record.update(flags)
     return record
@@ -918,8 +946,7 @@ def _photographs_of(
     """
     from photo_urls import photo_download_url, photo_preview_url
 
-    face_columns = {r["name"] for r in conn.execute("PRAGMA table_info(face)")}
-    sharpness = "f.sharpness" if "sharpness" in face_columns else "NULL"
+    sharpness = _sharpness_column(conn)
     best: Dict[int, Dict[str, Any]] = {}
     for row in conn.execute(
         f"""SELECT p.photo_id, p.source_url, p.file_name, p.taken_at, p.album_id,
@@ -989,23 +1016,7 @@ def person_detail(
         return None
     has_bibs = event_has_bibs(conn, event_id)
 
-    photos = _photographs_of(conn, person_id)
-    moments = bursts.group_into_moments(photos)
-    folded: List[Dict[str, Any]] = []
-    for number, group in enumerate(moments):
-        for place, index in enumerate(group):
-            photo = photos[index]
-            photo["moment"] = number
-            if place == 0:
-                if len(group) > 1:
-                    photo["moment_size"] = len(group)
-            else:
-                # A frame the page keeps but does not show a card for: it is
-                # behind the representative of its moment, still selected and
-                # still in the download.
-                photo["extra"] = True
-            folded.append(photo)
-    photos = folded
+    photos, moment_count = bursts.fold_into_cards(_photographs_of(conn, person_id))
 
     candidate = conn.execute(
         """SELECT f.face_id, f.det_score, f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b,
@@ -1035,5 +1046,5 @@ def person_detail(
         "division": row["division"] if has_bibs else None,
         "representative": representative,
         "photos": photos,
-        "moment_count": len(moments),
+        "moment_count": moment_count,
     }

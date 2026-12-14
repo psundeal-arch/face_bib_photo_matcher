@@ -16,8 +16,23 @@
       {% else %}
       <section>
         <div class="results-toolbar">
-          <p class="results-count">Total photos found: {{ payload.match_images|length }}</p>
+          <p class="results-count">
+            Total photos found: {{ payload.match_images|length }}{% if payload.match_moment_count and payload.match_moment_count < payload.match_images|length %}
+            &middot; {{ payload.match_moment_count }} moments{% endif %}
+          </p>
           {% if payload.match_images|length > 0 %}
+          {% if payload.match_moment_count and payload.match_moment_count < payload.match_images|length %}
+          <p class="results-burst-note">
+            Shots taken within seconds are stacked &mdash; {{ payload.match_images|length }}
+            photos in {{ payload.match_moment_count }} cards. Only the photo you see is
+            picked; a stacked card has <strong>Pick all</strong> to take the whole
+            burst, and <strong>+N</strong> opens it.
+          </p>
+          <label class="results-select-all">
+            <input type="checkbox" id="showEveryFrame" />
+            Show every frame
+          </label>
+          {% endif %}
           <label class="results-select-all">
             <input type="checkbox" id="selectAllPhotos" checked />
             Select all
@@ -50,12 +65,24 @@
         {% else %}
         <section class="thumb-grid">
           {% for item in payload.match_images %}
-          <article class="thumb-card">
+          {% set folded = item.moment_size and item.moment_size > 1 %}
+          <article class="thumb-card{{ ' thumb-card-extra' if item.extra else '' }}"
+                   data-moment="{{ item.moment }}"{{ ' hidden' | safe if item.extra else '' }}>
             <div class="thumb-link">
               <label class="thumb-select">
-                <input type="checkbox" class="thumb-select-checkbox" data-photo-index="{{ loop.index0 }}" checked />
+                <input type="checkbox" class="thumb-select-checkbox" data-photo-index="{{ loop.index0 }}" data-moment="{{ item.moment }}"{{ '' if item.extra else ' checked' }} />
                 Pick
               </label>
+              {% if folded %}
+              <label class="thumb-select thumb-select-whole-burst">
+                <input type="checkbox" class="thumb-burst-all" data-moment="{{ item.moment }}" />
+                Pick all {{ item.moment_size }}
+              </label>
+              <button type="button" class="thumb-burst-badge" data-open-moment="{{ item.moment }}"
+                      title="{{ item.moment_size }} shots within a few seconds -- click to open">
+                +{{ item.moment_size - 1 }}
+              </button>
+              {% endif %}
               <img
                 src="{{ item.preview_url }}"
                 alt="{{ item.image_name }}"
@@ -89,6 +116,7 @@
       </section>
       {% endif %}
     </main>
+    <script src="static/bursts.js"></script>
     <script>
       function handleThumbnailError(img) {
         img.style.display = "none";
@@ -167,19 +195,16 @@
           selectionSummaryEl.textContent = "Selected: " + checkedCount + " / " + pickEls.length;
         }
 
+        var stacks = wireBurstStacks(pickEls, refreshSelectAllState);
+
         selectAllEl.addEventListener("change", function () {
           var checked = selectAllEl.checked;
           pickEls.forEach(function (el) {
             el.checked = checked;
           });
           selectAllEl.indeterminate = false;
+          stacks.refreshAll();
           refreshSelectAllState();
-        });
-
-        pickEls.forEach(function (el) {
-          el.addEventListener("change", function () {
-            refreshSelectAllState();
-          });
         });
 
         refreshSelectAllState();

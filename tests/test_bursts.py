@@ -108,3 +108,43 @@ class TestNothingIsLost(unittest.TestCase):
         flat = [i for group in grouped for i in group]
         self.assertEqual(sorted(flat), list(range(40)))
         self.assertEqual(len(flat), 40)
+
+
+class TestTurningAPageIntoCards(unittest.TestCase):
+    """What both the results page and a person's page do with a list."""
+
+    def test_newest_first(self) -> None:
+        out = bursts.newest_first([shot(20), shot(40), shot(30)])
+        self.assertEqual([p["taken_at"] for p in out],
+                         [shot(40)["taken_at"], shot(30)["taken_at"], shot(20)["taken_at"]])
+
+    def test_the_undated_fall_in_behind_in_the_order_they_came(self) -> None:
+        """A search page's own order, and every RunSignup race, is carried by
+        that order alone -- sorting those to the front or scrambling them
+        would throw it away."""
+        items = [dict(shot(20), taken_at=None, tag="first"),
+                 shot(30),
+                 dict(shot(20), taken_at=None, tag="second")]
+        out = bursts.newest_first(items)
+        self.assertEqual([p.get("tag") for p in out], [None, "first", "second"])
+
+    def test_folding_marks_the_lead_and_the_frames_behind_it(self) -> None:
+        frames = [shot(20, micro=i * 110000, sharpness=float(i)) for i in range(3)]
+        folded, count = bursts.fold_into_cards(frames)
+        self.assertEqual(count, 1)
+        self.assertEqual(len(folded), 3)
+        self.assertEqual(folded[0]["moment_size"], 3)
+        self.assertEqual(folded[0]["face_sharpness"], 2.0)
+        self.assertTrue(all(p.get("extra") for p in folded[1:]))
+
+    def test_folding_never_loses_or_invents_a_photograph(self) -> None:
+        frames = [shot(20 + i // 5, micro=(i % 5) * 110000) for i in range(23)]
+        folded, _count = bursts.fold_into_cards(frames)
+        self.assertEqual(len(folded), 23)
+        self.assertEqual(len({id(p) for p in folded}), 23)
+
+    def test_a_list_with_no_times_folds_into_nothing(self) -> None:
+        frames = [dict(shot(20), taken_at=None) for _ in range(4)]
+        folded, count = bursts.fold_into_cards(frames)
+        self.assertEqual(count, 4)
+        self.assertFalse(any(p.get("extra") for p in folded))

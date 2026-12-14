@@ -27,6 +27,7 @@ from flask import Flask, jsonify, render_template, request, send_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app_config import get_section, load_yaml_config
+import bursts
 import gallery_db
 from image_io import DEFAULT_MAX_LONG_EDGE, decode_image_bgr
 from vector_store import VectorStore
@@ -496,6 +497,29 @@ def count_race_persons_for_label(race_label: str) -> int:
     return gallery_db.person_count(gallery_connection(), int(event["event_id"]))
 
 
+def _carry_burst_fields(entry: Dict[str, Any], match: Dict[str, Any]) -> None:
+    """Keep what it takes to tell one burst from the next.
+
+    A photograph can match on several faces; the sharpest is the one whose
+    box says whether the camera held still, so that is the one kept.
+    """
+    held = entry.get("face_sharpness")
+    offered = match.get("face_sharpness")
+    if "album_id" not in entry:
+        entry["album_id"] = match.get("album_id")
+        entry["taken_at"] = match.get("taken_at")
+    if offered is None:
+        entry.setdefault("face_sharpness", None)
+        for key in ("face_left", "face_top", "face_right", "face_bottom"):
+            entry.setdefault(key, match.get(key))
+        return
+    if held is not None and float(held) >= float(offered):
+        return
+    entry["face_sharpness"] = float(offered)
+    for key in ("face_left", "face_top", "face_right", "face_bottom"):
+        entry[key] = match.get(key)
+
+
 def build_match_images(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     by_source: Dict[str, Dict[str, Any]] = {}
@@ -519,8 +543,12 @@ def build_match_images(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "_hash_match": False,
                 "_embedding_match": False,
             }
+            _carry_burst_fields(entry, m)
             by_source[source_url] = entry
         else:
+            # Several faces in one photograph can match. The sharpest of them
+            # is the one that decides where this photograph sits in a burst.
+            _carry_burst_fields(entry, m)
             # Fill missing album metadata from any matching record.
             if not entry.get("album_title") and m.get("album_title"):
                 entry["album_title"] = m.get("album_title")
@@ -550,8 +578,11 @@ def build_match_images(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         entry["match_details"] = None
         items.append(entry)
 
+    # Newest first, as on a person's page. Photographs nobody dated -- every
+    # RunSignup race -- keep the file-name order they have always had and
+    # fall in behind, rather than scattering through the page.
     items.sort(key=lambda x: str(x.get("image_name", "")))
-    return items
+    return bursts.newest_first(items)
 
 
 def decode_uploaded_image(file_storage: Any) -> np.ndarray:
@@ -1533,7 +1564,15 @@ def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Option
     }
     all_match_images = build_match_images(payload.get("matches", []))
     payload["match_images_total"] = len(all_match_images)
-    payload["match_images"] = all_match_images[:max_results] if max_results > 0 else all_match_images
+    folded, moment_count = bursts.fold_into_cards(all_match_images)
+    payload["match_moment_total"] = moment_count
+    if max_results > 0:
+        # The cap counts cards, not frames. Thirty frames of one burst used
+        # to fill the page and hide every other photograph behind them.
+        folded = [p for p in folded if int(p.get("moment", 0)) < max_results]
+        moment_count = min(moment_count, max_results)
+    payload["match_images"] = folded
+    payload["match_moment_count"] = moment_count
     return payload, None, 200
 
 
