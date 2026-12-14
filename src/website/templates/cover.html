@@ -26,8 +26,12 @@
               <div class="race-cover-placeholder">No cover image</div>
               {% endif %}
               <div class="race-cover-title">{{ race.label }}</div>
-            {% if race.photo_count %}
-            <div class="race-cover-meta">{{ race.photo_count }} photos</div>
+            {% if race.photo_count or race.video_count %}
+            <div class="race-cover-meta">
+              {{ race.photo_count }} photo{{ '' if race.photo_count == 1 else 's' }}
+              {%- if race.video_count %} &middot; {{ race.video_count }}
+              video{{ '' if race.video_count == 1 else 's' }}{% endif %}
+            </div>
             {% endif %}
             </a>
             {% if race.person_count and race.person_count > 0 %}

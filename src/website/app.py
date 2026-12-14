@@ -478,14 +478,15 @@ def race_has_bibs(race_label: str) -> bool:
         return True
 
 
-def count_race_photos_for_label(race_label: str) -> int:
+def count_race_media_for_label(race_label: str) -> Dict[str, int]:
+    """Photographs and videos counted apart, as the gallery shows them."""
     event, _ = event_for_race(race_label)
     if event is None:
-        return 0
+        return {"image": 0, "video": 0}
     try:
-        return gallery_db.event_photo_count(gallery_connection(), int(event["event_id"]))
+        return gallery_db.event_media_counts(gallery_connection(), int(event["event_id"]))
     except Exception:  # noqa: BLE001
-        return 0
+        return {"image": 0, "video": 0}
 
 
 def count_race_persons_for_label(race_label: str) -> int:
@@ -861,7 +862,8 @@ def cover_page() -> Any:
                 "has_bibs": race_has_bibs(label),
                 "cover_image_url": resolve_race_cover_image_url(label),
                 "person_count": count_race_persons_for_label(label),
-                "photo_count": count_race_photos_for_label(label),
+                "photo_count": count_race_media_for_label(label)["image"],
+                "video_count": count_race_media_for_label(label)["video"],
             }
         )
     return render_template(
