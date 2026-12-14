@@ -90,6 +90,9 @@
                 loading="lazy"
                 onerror="handleThumbnailError(this)"
               />
+              <a href="{{ item.download_url }}" target="_blank" rel="noopener noreferrer"
+                 class="thumb-download" title="Download {{ item.image_name }}"
+                 aria-label="Download {{ item.image_name }}">&#8681;</a>
               <div class="thumb-fallback" hidden>
                 <p class="thumb-fallback-title">Photo Information</p>
                 <p><strong>Album:</strong> {{ item.album_title or "Unknown album" }}</p>
@@ -106,9 +109,6 @@
             <div class="thumb-match-meta">
               {{ item.match_summary }}{% if item.match_details %} ({{ item.match_details }}){% endif %}
             </div>
-            <a href="{{ item.download_url }}" target="_blank" rel="noopener noreferrer" class="thumb-download" title="{{ item.image_name }}">
-              &#8681; {{ item.image_name | shortname }}
-            </a>
           </article>
           {% endfor %}
         </section>
