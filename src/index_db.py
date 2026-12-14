@@ -641,6 +641,7 @@ def ingest_persons(
     sidecar: Path,
     event_id: int,
     inherit_from: Optional[Path] = None,
+    replace: bool = True,
 ) -> Dict[str, int]:
     """Import a people gallery into the database, ids and all.
 
@@ -670,7 +671,12 @@ def ingest_persons(
 
     renames = inherited_ids(inherit_from, persons) if inherit_from else {}
 
-    stats = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0, "inherited": 0}
+    if replace:
+        clear_auto_links(conn, event_id)
+
+    stats = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0,
+             "inherited": 0, "retired": 0}
+    kept_ids: set = set()
     for person in persons:
         if not isinstance(person, dict):
             continue
@@ -680,6 +686,7 @@ def ingest_persons(
         if person_id in renames:
             person_id = renames[person_id]
             stats["inherited"] += 1
+        kept_ids.add(person_id)
         stats["persons"] += 1
         conn.execute(
             "INSERT OR IGNORE INTO person (person_id, created_at) VALUES (?, ?)",
@@ -748,8 +755,84 @@ def ingest_persons(
             ),
         )
 
+    if replace:
+        stats["retired"] = drop_stale_persons(conn, event_id, kept_ids)
+    stats["kept_ids"] = kept_ids  # the caller retires the rest when there are several files
     conn.commit()
     return stats
+
+
+def clear_auto_links(conn: sqlite3.Connection, event_id: int) -> int:
+    """Forget which person each of this event's faces belonged to.
+
+    person_face.face_id is unique, so a face already claimed by the previous
+    clustering cannot be claimed by the new one -- the insert is ignored and
+    the face silently keeps its old owner, or loses one entirely when that
+    person is retired. A re-clustering reported "1948 faces linked" while
+    linking none of them.
+
+    Hand-made links are left alone: those are the one thing here that cannot
+    be recomputed.
+    """
+    return conn.execute(
+        """DELETE FROM person_face
+            WHERE source = 'auto'
+              AND face_id IN (SELECT f.face_id FROM face f
+                                JOIN photo p ON p.photo_id = f.photo_id
+                                JOIN album a ON a.album_id = p.album_id
+                               WHERE a.event_id = ?)""",
+        (event_id,),
+    ).rowcount
+
+
+def drop_stale_persons(
+    conn: sqlite3.Connection, event_id: int, kept_ids: Iterable[str]
+) -> int:
+    """Remove this event's people who are not in the new clustering.
+
+    Importing used to only add. Re-clustering an album therefore left the
+    previous run's people behind, and the gallery showed both: 246 cards for
+    197 people, the extra ones pointing at a grouping that no longer exists.
+    It stayed hidden while re-clusterings inherited nearly every id.
+
+    A person in several events only loses this event: the row goes, and the
+    person themselves only when no event holds them any more.
+    """
+    kept = set(kept_ids)
+    stale = [
+        str(row["person_id"])
+        for row in conn.execute(
+            "SELECT person_id FROM person_event WHERE event_id = ?", (event_id,)
+        )
+        if str(row["person_id"]) not in kept
+    ]
+    if not stale:
+        return 0
+
+    for person_id in stale:
+        # Only the faces that belong to this event: another event's links are
+        # that event's business.
+        conn.execute(
+            """DELETE FROM person_face
+                WHERE person_id = ?
+                  AND face_id IN (SELECT f.face_id FROM face f
+                                    JOIN photo p ON p.photo_id = f.photo_id
+                                    JOIN album a ON a.album_id = p.album_id
+                                   WHERE a.event_id = ?)""",
+            (person_id, event_id),
+        )
+        conn.execute(
+            "DELETE FROM person_event WHERE person_id = ? AND event_id = ?",
+            (person_id, event_id),
+        )
+        conn.execute(
+            """DELETE FROM person
+                WHERE person_id = ?
+                  AND NOT EXISTS (SELECT 1 FROM person_event pe
+                                   WHERE pe.person_id = person.person_id)""",
+            (person_id,),
+        )
+    return len(stale)
 
 
 def cmd_ingest_persons(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
@@ -759,22 +842,38 @@ def cmd_ingest_persons(args: argparse.Namespace, conn: sqlite3.Connection) -> in
         print(f"no *.persons.json under {path}")
         return 1
     event_id = upsert_event(conn, args.event_label)
-    total = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0, "inherited": 0}
+    total = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0,
+             "inherited": 0, "retired": 0}
     inherit_from = Path(args.inherit_ids) if getattr(args, "inherit_ids", "") else None
     if inherit_from and len(sidecars) > 1:
         print("--inherit-ids takes one sidecar at a time")
         return 1
+    several = len(sidecars) > 1
+    if several:
+        clear_auto_links(conn, event_id)
+    kept_ids: set = set()
     for sidecar in sidecars:
-        stats = ingest_persons(conn, sidecar, event_id, inherit_from=inherit_from)
+        stats = ingest_persons(
+            conn, sidecar, event_id, inherit_from=inherit_from, replace=not several
+        )
+        kept_ids |= stats["kept_ids"]
         for key in total:
             total[key] += stats[key]
         print(f"  {sidecar.name}: {stats['persons']} persons, {stats['faces']} faces linked")
+    if several:
+        total["retired"] = drop_stale_persons(conn, event_id, kept_ids)
+        conn.commit()
     if total["no_hashes"]:
         # Written before the sidecar carried face hashes: re-run
         # build_person_index to get face-level links.
         print(f"  {total['no_hashes']} photo entries carry no face hashes")
     if total["unmatched"]:
         print(f"  {total['unmatched']} faces not found in this event's photos")
+    if total["retired"]:
+        print(
+            f"  {total['retired']} people from the previous clustering retired "
+            f"(their grouping no longer exists)"
+        )
     if inherit_from:
         print(
             f"  {total['inherited']} of {total['persons']} kept the id they already "

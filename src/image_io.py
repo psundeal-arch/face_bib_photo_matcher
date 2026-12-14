@@ -99,6 +99,13 @@ def decode_image_bgr(
             import io
 
             with Image.open(io.BytesIO(data)) as pil_image:
+                # A JPEG can be decoded straight to a fraction of its size,
+                # which is how a 120-megapixel panorama fits: the cap below
+                # is about what we have to hold in memory, not about
+                # throwing away a photograph for being large. Without this,
+                # a real group photo from a Drive folder decoded to None.
+                if max_long_edge:
+                    pil_image.draft("RGB", (max_long_edge, max_long_edge))
                 width, height = pil_image.size
                 if width * height > MAX_PIXELS:
                     return None

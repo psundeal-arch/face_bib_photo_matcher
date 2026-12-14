@@ -110,3 +110,48 @@ class TestLimits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAVeryLargePhotograph(unittest.TestCase):
+    """A 120-megapixel panorama in a Drive folder decoded to nothing.
+
+    The pixel cap is there to stop a decompression bomb from eating the box,
+    not to discard a real group photograph for being big. A JPEG can be
+    decoded at a fraction of its stored size, so the cap applies to what we
+    actually hold.
+    """
+
+    def jpeg(self, width: int, height: int) -> bytes:
+        import io
+
+        from PIL import Image
+
+        image = Image.new("RGB", (width, height), (90, 120, 150))
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=60)
+        return buffer.getvalue()
+
+    def test_a_huge_jpeg_still_decodes_when_a_target_size_is_given(self) -> None:
+        from image_io import decode_image_bgr
+
+        # 9000x6000 is 54 megapixels: large enough that decoding it whole is
+        # what we are avoiding, small enough for a test to build.
+        data = self.jpeg(9000, 6000)
+        out = decode_image_bgr(data, max_long_edge=2400)
+        self.assertIsNotNone(out, "a large photograph must not be dropped")
+        self.assertLessEqual(max(out.shape[:2]), 2400)
+
+    def test_the_cap_still_applies_when_no_target_size_is_given(self) -> None:
+        import image_io
+
+        data = self.jpeg(400, 300)
+        from unittest.mock import patch
+
+        with patch.object(image_io, "MAX_PIXELS", 10):
+            self.assertIsNone(image_io.decode_image_bgr(data))
+
+    def test_a_small_photograph_is_unchanged_by_the_draft_step(self) -> None:
+        from image_io import decode_image_bgr
+
+        out = decode_image_bgr(self.jpeg(640, 480), max_long_edge=2400)
+        self.assertEqual(out.shape[:2], (480, 640))

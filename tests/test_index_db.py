@@ -595,3 +595,170 @@ class TestAPhotoComesBack(unittest.TestCase):
         again = self.ingest("unavailable")
         self.assertEqual(again["status"], "unavailable")
         self.assertIsNotNone(again["unavailable_at"])
+
+
+class TestReclusteringRetiresWhatItReplaced(unittest.TestCase):
+    """Re-clustering an album used to leave the previous run's people behind.
+
+    The gallery then showed both groupings at once -- 246 cards for 197
+    people. It stayed hidden for as long as re-clusterings inherited nearly
+    every id, and surfaced on an album that grew from 97 photos to 274.
+    """
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "index.db"
+        self.vectors = self.root / "embeddings.f32"
+        self.urls = [f"https://drive.google.com/file/d/f{i}/view" for i in range(4)]
+
+        import index_db
+        from vector_store import VectorStore
+
+        self.conn = index_db.open_db(self.db)
+        store = VectorStore(self.vectors, dim=4)
+        images = [
+            {
+                "source_url": url,
+                "file_name": f"{i}.jpg",
+                "status": "ok",
+                "width": 100,
+                "height": 80,
+                "media_index": i,
+                "faces": [
+                    {
+                        "face_hash": f"h{i}",
+                        "det_score": 0.9,
+                        "bbox": [1, 2, 3, 4],
+                        "embedding": [0.5, 0.5, 0.5, 0.5],
+                    }
+                ],
+                "bib_numbers": [],
+            }
+            for i, url in enumerate(self.urls)
+        ]
+        self.event_id, album_id = index_db.ensure_scan_album(
+            self.conn, event_label="E", key="reports/a.json", album_title="A",
+            album_url="https://drive.google.com/drive/folders/f", provider="drive",
+        )
+        index_db.write_images(self.conn, store, album_id, images)
+        self.conn.commit()
+
+    def sidecar(self, name: str, people) -> Path:
+        path = self.root / name
+        path.write_text(
+            json.dumps(
+                {
+                    "persons": [
+                        {
+                            "person_id": pid,
+                            "photo_count": len(indexes),
+                            "face_count": len(indexes),
+                            "photos": [
+                                {"source_url": self.urls[i], "face_hashes": [f"h{i}"]}
+                                for i in indexes
+                            ],
+                        }
+                        for pid, indexes in people
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def counts(self):
+        import index_db
+
+        return {
+            "person_event": self.conn.execute(
+                "SELECT COUNT(*) FROM person_event WHERE event_id = ?", (self.event_id,)
+            ).fetchone()[0],
+            "person": self.conn.execute("SELECT COUNT(*) FROM person").fetchone()[0],
+            "links": self.conn.execute("SELECT COUNT(*) FROM person_face").fetchone()[0],
+        }
+
+    def test_the_old_grouping_does_not_survive_the_new_one(self) -> None:
+        import index_db
+
+        first = self.sidecar("one.persons.json", [("old-a", [0, 1]), ("old-b", [2, 3])])
+        index_db.ingest_persons(self.conn, first, self.event_id)
+        self.assertEqual(self.counts(), {"person_event": 2, "person": 2, "links": 4})
+
+        # A re-clustering that groups the same faces differently.
+        second = self.sidecar("two.persons.json", [("new-a", [0, 1, 2, 3])])
+        stats = index_db.ingest_persons(self.conn, second, self.event_id)
+        self.assertEqual(stats["retired"], 2)
+        self.assertEqual(
+            self.counts(),
+            {"person_event": 1, "person": 1, "links": 4},
+            "the gallery must show one grouping, not both",
+        )
+
+    def test_a_person_still_in_the_new_grouping_is_kept(self) -> None:
+        import index_db
+
+        first = self.sidecar("one.persons.json", [("keep", [0, 1]), ("drop", [2])])
+        index_db.ingest_persons(self.conn, first, self.event_id)
+        second = self.sidecar("two.persons.json", [("keep", [0, 1])])
+        stats = index_db.ingest_persons(self.conn, second, self.event_id)
+        self.assertEqual(stats["retired"], 1)
+        rows = [
+            r["person_id"]
+            for r in self.conn.execute(
+                "SELECT person_id FROM person_event WHERE event_id = ?", (self.event_id,)
+            )
+        ]
+        self.assertEqual(rows, ["keep"])
+
+
+class TestHandMadeLinksSurvive(unittest.TestCase):
+    """A re-clustering may overwrite its own work, never a person's."""
+
+    def test_a_manual_link_is_not_cleared(self) -> None:
+        import index_db
+        from vector_store import VectorStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conn = index_db.open_db(root / "index.db")
+            store = VectorStore(root / "embeddings.f32", dim=4)
+            event_id, album_id = index_db.ensure_scan_album(
+                conn, event_label="E", key="reports/a.json", album_title="A",
+                album_url="https://drive.google.com/drive/folders/f", provider="drive",
+            )
+            index_db.write_images(conn, store, album_id, [
+                {
+                    "source_url": "https://drive.google.com/file/d/f0/view",
+                    "file_name": "0.jpg", "status": "ok", "width": 10, "height": 10,
+                    "media_index": 0, "bib_numbers": [],
+                    "faces": [{"face_hash": "h0", "det_score": 0.9, "bbox": [1, 2, 3, 4],
+                               "embedding": [0.5, 0.5, 0.5, 0.5]}],
+                },
+                {
+                    "source_url": "https://drive.google.com/file/d/f1/view",
+                    "file_name": "1.jpg", "status": "ok", "width": 10, "height": 10,
+                    "media_index": 1, "bib_numbers": [],
+                    "faces": [{"face_hash": "h1", "det_score": 0.9, "bbox": [1, 2, 3, 4],
+                               "embedding": [0.5, 0.5, 0.5, 0.5]}],
+                },
+            ])
+            face_ids = [r[0] for r in conn.execute("SELECT face_id FROM face ORDER BY face_id")]
+            conn.execute("INSERT INTO person (person_id, created_at) VALUES ('by-hand', 'now')")
+            conn.execute(
+                "INSERT INTO person_face (person_id, face_id, source) VALUES (?, ?, 'manual')",
+                ("by-hand", face_ids[0]),
+            )
+            conn.execute(
+                "INSERT INTO person_face (person_id, face_id, source) VALUES (?, ?, 'auto')",
+                ("by-hand", face_ids[1]),
+            )
+            conn.commit()
+
+            removed = index_db.clear_auto_links(conn, event_id)
+            self.assertEqual(removed, 1)
+            left = conn.execute(
+                "SELECT source FROM person_face WHERE person_id = 'by-hand'"
+            ).fetchall()
+            self.assertEqual([r["source"] for r in left], ["manual"])
