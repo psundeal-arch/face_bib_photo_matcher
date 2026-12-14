@@ -131,7 +131,7 @@ def load_credentials(config: Optional[Dict[str, Any]] = None) -> Any:
     Returns None when only an API key is configured: a folder shared with
     anyone who has the link needs no account at all.
     """
-    config = config or drive_config()
+    config = drive_config() if config is None else config
 
     # What is configured is checked before anything is imported, so a missing
     # path or an empty config says so plainly instead of blaming a dependency.
