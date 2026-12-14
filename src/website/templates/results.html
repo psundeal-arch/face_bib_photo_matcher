@@ -90,9 +90,6 @@
                 loading="lazy"
                 onerror="handleThumbnailError(this)"
               />
-              <div class="thumb-match-meta">
-                {{ item.match_summary }}{% if item.match_details %} ({{ item.match_details }}){% endif %}
-              </div>
               <a href="{{ item.download_url }}" target="_blank" rel="noopener noreferrer"
                  class="thumb-download" title="Download {{ item.image_name }}"
                  aria-label="Download {{ item.image_name }}">&#8681;</a>

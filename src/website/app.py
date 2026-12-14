@@ -559,23 +559,13 @@ def build_match_images(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         entry["_hash_match"] = bool(entry["_hash_match"] or bool(m.get("hash_match")))
         entry["_embedding_match"] = bool(entry["_embedding_match"] or bool(m.get("embedding_match")))
 
-    for source_url, entry in by_source.items():
-        bib_match = bool(entry.pop("_bib_match"))
-        hash_match = bool(entry.pop("_hash_match"))
-        embedding_match = bool(entry.pop("_embedding_match"))
-        face_match = hash_match or embedding_match
-
-        if bib_match and face_match:
-            summary = "Bib + Face match"
-        elif bib_match:
-            summary = "Bib match"
-        elif face_match:
-            summary = "Face match"
-        else:
-            summary = "Match"
-
-        entry["match_summary"] = summary
-        entry["match_details"] = None
+    for entry in by_source.values():
+        # Which test caught the photograph is still on the match record the
+        # page is built from. It is no longer said on the card: it read the
+        # same on nearly every one of them.
+        entry.pop("_bib_match", None)
+        entry.pop("_hash_match", None)
+        entry.pop("_embedding_match", None)
         items.append(entry)
 
     # Newest first, as on a person's page. Photographs nobody dated -- every
