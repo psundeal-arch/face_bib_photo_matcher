@@ -1107,6 +1107,29 @@ def input_page() -> Any:
     )
 
 
+def _face_area(face: Any) -> float:
+    box = getattr(face, "bbox", None)
+    if box is None or len(box) < 4:
+        return 0.0
+    return float(max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1]))
+
+
+def centroid_of(embeddings: List[np.ndarray]) -> Optional[np.ndarray]:
+    """One query standing for several photos of the same person.
+
+    Averaging unit vectors pulls a blurred or turned-away face back toward
+    what the person usually looks like, which is why several selfies beat
+    one. Only worth doing when there is more than one photo to average.
+    """
+    usable = [e for e in embeddings if e is not None and e.size]
+    if len(usable) < 2:
+        return None
+    stacked = np.vstack([e / (np.linalg.norm(e) or 1.0) for e in usable])
+    mean = stacked.mean(axis=0)
+    norm = float(np.linalg.norm(mean))
+    return (mean / norm).astype(np.float32) if norm else None
+
+
 def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Optional[str], int]:
     bib_number = (request.form.get("bib_number") or "").strip()
     selected_race_for_bib = (request.form.get("race_label") or "").strip()
@@ -1127,21 +1150,30 @@ def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Option
     if embedding_threshold <= 0.0:
         return None, "embedding_threshold must be > 0", 400
 
-    photo = request.files.get("photo")
-    if photo is None:
+    photos = [f for f in request.files.getlist("photo") if f is not None]
+    if not photos:
         return None, "photo is required", 400
-
-    try:
-        image = decode_uploaded_image(photo)
-    except Exception as exc:
-        return None, f"Invalid image: {exc}", 400
 
     det_size = _cfg_int("WEBSITE_INSIGHTFACE_DET_SIZE", "insightface_det_size", 640)
     try:
         face_app = get_face_app(det_size)
-        detected = face_app.get(image)
     except Exception as exc:
         return None, f"InsightFace failed: {exc}", 500
+
+    detected: List[Any] = []
+    primary_faces: List[Any] = []  # the biggest face in each photo: the subject
+    for photo in photos:
+        try:
+            image = decode_uploaded_image(photo)
+        except Exception as exc:
+            return None, f"Invalid image: {exc}", 400
+        try:
+            found = face_app.get(image)
+        except Exception as exc:
+            return None, f"InsightFace failed: {exc}", 500
+        if found:
+            detected.extend(found)
+            primary_faces.append(max(found, key=_face_area))
 
     if not detected:
         return None, "No face detected in uploaded photo", 400
@@ -1157,6 +1189,13 @@ def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Option
         qe = get_face_embedding(face)
         if qe is not None:
             query_embeddings.append(qe)
+
+    # Several photos of one person average into a steadier query than any
+    # one of them; the individual faces stay as queries of their own, so a
+    # photo of two people still finds both.
+    centroid = centroid_of([get_face_embedding(f) for f in primary_faces])
+    if centroid is not None:
+        query_embeddings.append(centroid)
 
     selected_race = (request.form.get("race_label") or "").strip()
     reports_dir, resolved_race = resolve_reports_dir_by_race(selected_race)
@@ -1179,6 +1218,7 @@ def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Option
         "reports_dir": str(reports_dir),
         "embedding_threshold": embedding_threshold,
         "query": {
+            "photos": len(photos),
             "detected_faces": len(detected),
             "query_face_hash_count": len(query_hashes),
             "query_embedding_count": len(query_embeddings),

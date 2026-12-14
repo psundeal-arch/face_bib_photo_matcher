@@ -1113,3 +1113,10 @@ pre {
     bottom: 6px;
   }
 }
+
+/* An aside inside a form label: present, but not competing with the label. */
+.hint {
+  font-weight: 400;
+  font-size: 0.85em;
+  opacity: 0.7;
+}

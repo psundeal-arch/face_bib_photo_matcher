@@ -160,6 +160,8 @@ form.addEventListener("submit", async (e) => {
   let photoFile = null;
 
   if (source === "upload") {
+    // Several photos of one person are all sent: the server averages them
+    // into one steadier query and keeps each face as a query of its own.
     if (fileInput.files && fileInput.files.length > 0) {
       photoFile = fileInput.files[0];
     }
@@ -175,7 +177,12 @@ form.addEventListener("submit", async (e) => {
     return;
   }
 
-  setStatus("Submitting query and opening result page...");
+  const photoCount = source === "upload" && fileInput.files ? fileInput.files.length : 1;
+  setStatus(
+    photoCount > 1
+      ? "Submitting " + photoCount + " photos and opening result page..."
+      : "Submitting query and opening result page..."
+  );
   form.method = "POST";
   form.action = "results";
   form.enctype = "multipart/form-data";

@@ -263,3 +263,16 @@ class TestApiKeySources(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=False):
             os.environ.pop("DRIVE_API_KEY", None)
             self.assertEqual(ds.api_key_from({"api_key": "inline"}), "inline")
+
+
+class TestCommandsUseTheConfiguredClient(unittest.TestCase):
+    """Every entry point must pick up the API key, not just some of them."""
+
+    def test_listing_goes_through_the_default_client(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "src" / "drive_source.py"
+        text = source.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "DriveClient(load_credentials())",
+            text,
+            "a client built without the API key will be refused by Drive",
+        )

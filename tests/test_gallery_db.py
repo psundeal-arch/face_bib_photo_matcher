@@ -384,3 +384,38 @@ class TestEventWithoutNumbers(GalleryFixture):
     def test_an_event_that_does_read_numbers_still_shows_them(self) -> None:
         persons = gallery_db.persons_for_event(self.conn, self.event_id)
         self.assertTrue(all("bib" in p for p in persons))
+
+
+class TestCentroid(unittest.TestCase):
+    """Several photos of one person average into a steadier query."""
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "website"))
+        import app as site
+
+        self.site = site
+
+    def test_two_vectors_average_to_a_unit_vector_between_them(self) -> None:
+        a = np.array([1.0, 0.0] + [0.0] * 510, dtype=np.float32)
+        b = np.array([0.0, 1.0] + [0.0] * 510, dtype=np.float32)
+
+        centroid = self.site.centroid_of([a, b])
+
+        self.assertAlmostEqual(float(np.linalg.norm(centroid)), 1.0, places=5)
+        self.assertAlmostEqual(float(centroid[0]), float(centroid[1]), places=5)
+
+    def test_one_photo_needs_no_centroid(self) -> None:
+        a = np.array([1.0] + [0.0] * 511, dtype=np.float32)
+        self.assertIsNone(self.site.centroid_of([a]))
+
+    def test_nothing_to_average_is_not_an_error(self) -> None:
+        self.assertIsNone(self.site.centroid_of([]))
+
+    def test_length_does_not_sway_the_average(self) -> None:
+        # A longer vector must not outvote the others: they are normalized first.
+        a = np.array([1.0, 0.0] + [0.0] * 510, dtype=np.float32) * 10.0
+        b = np.array([0.0, 1.0] + [0.0] * 510, dtype=np.float32)
+
+        centroid = self.site.centroid_of([a, b])
+
+        self.assertAlmostEqual(float(centroid[0]), float(centroid[1]), places=5)

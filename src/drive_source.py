@@ -398,7 +398,7 @@ def set_default_client(client: Optional[DriveClient]) -> None:
 
 def cmd_list(args: argparse.Namespace) -> int:
     folder_id = folder_id_from(args.folder)
-    client = DriveClient(load_credentials())
+    client = default_client()
     entries = list(list_images(client, folder_id, recursive=args.recursive))
     if not entries:
         print(f"no images in folder {folder_id}")

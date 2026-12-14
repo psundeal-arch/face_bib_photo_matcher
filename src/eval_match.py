@@ -12,6 +12,14 @@ truth, so those are reported separately or not at all -- never averaged into
 one score. And a number read is itself fallible, so the precision here is a
 lower bound, not a certificate.
 
+Nor do the scores compare across events. Boston scores 0.44 against its own
+numbers and 0.60 once the answer key is filtered to numbers read often and
+confidently -- most of that gap was noise in the key, not in the matching.
+Confidence means different things in albums scanned in different eras, so a
+filter that leaves 555 numbers in one event leaves 7 in another. Use this to
+compare a change against no change, on one event, with the same settings on
+both sides.
+
     python src/eval_match.py --event "Redmond Harvest Half 2026"
     python src/eval_match.py --event "..." --threshold 0.9 --out before.json
 """
