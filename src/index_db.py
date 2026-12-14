@@ -317,7 +317,7 @@ def write_videos(
             "SELECT photo_id, source_url FROM photo WHERE album_id = ?", (album_id,)
         )
     }
-    stats = {"videos": 0, "videos_new": 0}
+    stats = {"videos": 0, "videos_new": 0, "faces_dropped": 0}
     for index, video in enumerate(videos, start=1):
         if not isinstance(video, dict):
             continue
@@ -353,7 +353,34 @@ def write_videos(
                     WHERE photo_id = ?""",
                 row + (photo_id,),
             )
+            stats["faces_dropped"] += _forget_faces(conn, photo_id)
     return stats
+
+
+def _forget_faces(conn: sqlite3.Connection, photo_id: int) -> int:
+    """Drop the faces read from a row that turns out to be a video.
+
+    A video listed late -- or a Google Photos video, whose media URL serves
+    its poster frame and so scans as an ordinary photograph -- can already
+    have faces against it. One frame of a moving person is exactly the noise
+    videos are kept out of the index to avoid, so the faces go.
+
+    Their vectors stay in the file: it is append-only, and a row no face
+    points at is simply never matched back.
+    """
+    faces = [int(r[0]) for r in conn.execute(
+        "SELECT face_id FROM face WHERE photo_id = ?", (photo_id,)
+    )]
+    if not faces:
+        return 0
+    marks = ",".join("?" for _ in faces)
+    for table in ("face_bib", "person_face"):
+        try:
+            conn.execute(f"DELETE FROM {table} WHERE face_id IN ({marks})", faces)
+        except sqlite3.OperationalError:
+            pass
+    conn.execute(f"DELETE FROM face WHERE face_id IN ({marks})", faces)
+    return len(faces)
 
 
 def write_images(

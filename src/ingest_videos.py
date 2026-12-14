@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import drive_source
 import index_db
 import photo_cache
+import photo_urls
 from image_io import decode_image_bgr
 from scan_url_list import album_key
 
@@ -40,22 +41,41 @@ def videos_in(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [v for v in videos if isinstance(v, dict)] if isinstance(videos, list) else []
 
 
-def store_poster(file_id: str) -> bool:
+def poster_bytes_for(video: dict) -> bytes:
+    """This video's poster frame, asked for the way its source gives it.
+
+    Drive hands out a thumbnail of its own. Google Photos needs no thumbnail
+    call at all: a video's media URL already serves its poster frame, which is
+    why a content-type probe mistakes every video there for a photograph.
+    """
+    url = str(video.get("url") or "")
+    file_id = str(video.get("id") or "")
+    if photo_urls.is_google_drive(url) or not url:
+        return drive_source.poster_bytes(file_id, long_edge=800)
+
+    import requests
+
+    reply = requests.get(photo_urls.photo_preview_url(url), timeout=60)
+    reply.raise_for_status()
+    return reply.content
+
+
+def store_poster(video: dict) -> bool:
     """Keep this video's poster at both of our sizes. Never raises."""
-    if not file_id:
+    external_id = str(video.get("id") or "")
+    if not external_id:
         return False
-    if photo_cache.path_for(file_id, "thumb").exists():
+    if photo_cache.path_for(external_id, "thumb").exists():
         return False
     try:
-        raw = drive_source.poster_bytes(file_id, long_edge=800)
-        image = decode_image_bgr(raw)
+        image = decode_image_bgr(poster_bytes_for(video))
         if image is None:
             return False
-        photo_cache.store(file_id, image, "preview")
-        photo_cache.store(file_id, image, "thumb")
+        photo_cache.store(external_id, image, "preview")
+        photo_cache.store(external_id, image, "thumb")
         return True
     except Exception as exc:  # noqa: BLE001
-        print(f"  poster unavailable for {file_id}: {exc}")
+        print(f"  poster unavailable for {external_id}: {exc}")
         return False
 
 
@@ -109,13 +129,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     conn = index_db.open_db(db_path)
     label = args.event_label or payload.get("album_title") or urls_path.stem
     report = urls_path.with_name(urls_path.name.replace(".urls.json", ".json"))
+    first = str(videos[0].get("url") or "")
+    provider = "google_drive" if photo_urls.is_google_drive(first) else "google_photos"
     _, album_id = index_db.ensure_scan_album(
         conn,
         label,
         album_key(report),
         album_title=payload.get("album_title"),
         album_url=payload.get("album_url"),
-        provider="google_drive",
+        provider=provider,
         reports_dir=urls_path.parent,
     )
 
@@ -124,13 +146,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"{stats['videos']} videos listed ({stats['videos_new']} new) in {label!r}")
 
     if not args.skip_posters:
-        kept = sum(store_poster(str(v.get("id") or "")) for v in videos)
+        kept = sum(store_poster(v) for v in videos)
         print(f"posters: {kept} fetched, {len(videos) - kept} already held or unavailable")
 
+    # Only Drive can meet a visitor with a sign-in wall per file. A Google
+    # Photos album is shared or it is not, and if it were not we could not
+    # have listed it at all.
     unplayable = [
         str(v.get("name"))
         for v in videos
-        if anyone_can_play(str(v.get("id") or ""), str(v.get("name") or "")) is False
+        if provider == "google_drive"
+        and anyone_can_play(str(v.get("id") or ""), str(v.get("name") or "")) is False
     ]
     if unplayable:
         print(

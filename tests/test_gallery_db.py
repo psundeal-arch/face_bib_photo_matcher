@@ -653,7 +653,7 @@ class TestAVideoInTheGallery(GalleryFixture):
     def test_the_grid_shows_photographs_until_it_is_asked_for_videos(self) -> None:
         """A forty-minute video between two snapshots is not a tile anyone
         wants to scroll past, so the two are separate views."""
-        self.assertEqual(self.stats, {"videos": 1, "videos_new": 1})
+        self.assertEqual(self.stats, {"videos": 1, "videos_new": 1, "faces_dropped": 0})
         default = [p["image_name"] for p in gallery_db.photos_for_event(self.conn, self.event_id)]
         self.assertEqual(default, ["p1.jpg", "p2.jpg", "p3.jpg"])
         videos = [
@@ -704,7 +704,7 @@ class TestAVideoInTheGallery(GalleryFixture):
         )
         writable.commit()
         writable.close()
-        self.assertEqual(again, {"videos": 1, "videos_new": 0})
+        self.assertEqual(again, {"videos": 1, "videos_new": 0, "faces_dropped": 0})
         self.conn = gallery_db.connect(self.db_path)
         videos = gallery_db.photos_for_event(self.conn, self.event_id, kind="video")
         self.assertEqual(len(videos), 1)
@@ -737,3 +737,71 @@ class TestAVideoIsCalledByItsName(unittest.TestCase):
     def test_a_video_file_name_survives(self) -> None:
         self.assertEqual(gallery_db.display_label("speeches.mp4", 3), "speeches.mp4")
         self.assertEqual(gallery_db.display_label("IMG_0042.MOV", 3), "IMG_0042.MOV")
+
+
+class TestAPhotographThatTurnsOutToBeAVideo(unittest.TestCase):
+    """Google Photos serves a video's poster frame at its media URL, so a
+    video listed after the scan has already read it arrives with faces."""
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp()
+        root = Path(self.dir)
+        self.db_path = root / "index.db"
+        conn = index_db.open_db(self.db_path)
+        store = VectorStore(root / "embeddings.f32")
+        self.event_id, self.album_id = index_db.ensure_scan_album(
+            conn, "Gala", "reports/gala.json"
+        )
+        index_db.write_images(conn, store, self.album_id, [
+            {
+                "source_url": "https://lh3.googleusercontent.com/pw/AP1GczVideoPoster",
+                "image_name": "clip.jpg",
+                "status": "ok",
+                "faces": [
+                    {"face_hash": "h1", "det_score": 0.9,
+                     "bbox": {"left": 1, "top": 1, "right": 9, "bottom": 9},
+                     "embedding": [0.1] * 512},
+                ],
+            },
+        ])
+        conn.commit()
+        self.conn = conn
+        self.store = store
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_listing_it_as_a_video_takes_its_faces_away(self) -> None:
+        before = self.conn.execute("SELECT COUNT(*) FROM face").fetchone()[0]
+        self.assertEqual(before, 1)
+
+        stats = index_db.write_videos(self.conn, self.album_id, [
+            {
+                "id": "AF1QipItem",
+                "name": "AF1QipItem",
+                "duration_ms": 44597,
+                "width": 1920,
+                "height": 1080,
+                "url": "https://lh3.googleusercontent.com/pw/AP1GczVideoPoster",
+            },
+        ])
+        self.conn.commit()
+
+        self.assertEqual(stats["faces_dropped"], 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM face").fetchone()[0], 0)
+        row = self.conn.execute("SELECT kind, duration_ms FROM photo").fetchone()
+        self.assertEqual((row[0], row[1]), ("video", 44597))
+
+    def test_it_is_no_longer_among_the_photographs(self) -> None:
+        index_db.write_videos(self.conn, self.album_id, [
+            {"id": "AF1QipItem", "name": "AF1QipItem", "duration_ms": 44597,
+             "url": "https://lh3.googleusercontent.com/pw/AP1GczVideoPoster"},
+        ])
+        self.conn.commit()
+        gallery = gallery_db.connect(self.db_path)
+        self.assertEqual(gallery_db.photos_for_event(gallery, self.event_id), [])
+        videos = gallery_db.photos_for_event(gallery, self.event_id, kind="video")
+        self.assertEqual(len(videos), 1)
+        self.assertEqual(videos[0]["duration_ms"], 44597)

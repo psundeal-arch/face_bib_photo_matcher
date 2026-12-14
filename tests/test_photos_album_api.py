@@ -1,0 +1,182 @@
+"""Reading a shared album by asking it, rather than by scrolling it."""
+
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import photos_album_api as api  # noqa: E402
+
+
+SHARE = "https://photos.google.com/share/AF1QipAlbum123?key=SECRETKEY"
+
+
+def item(media_id, url, *, taken=1797122927860, video_ms=None, w=4032, h=3024):
+    extras = {"15": 40539}
+    if video_ms is not None:
+        extras[api.VIDEO_KEY] = [video_ms, None, w, h, None, 4, 134, None, [], False,
+                                 None, None, None, [url]]
+    return [media_id, [url, w, h], taken, "hash", -28800000, 1797214655451,
+            ["AF1QipAlbumRef"], [[2]], 2, extras]
+
+
+def reply(items, token):
+    payload = json.dumps([None, items, token, ["AF1QipAlbum123", "Gala"], None, 0])
+    envelope = json.dumps([["wrb.fr", api.RPC, payload, None, None, None, "generic"]])
+    return ")]}'\n\n" + str(len(envelope)) + "\n" + envelope + "\n"
+
+
+class TestReadingTheAlbumsOwnListing(unittest.TestCase):
+    def test_it_takes_the_album_id_and_key_out_of_a_share_link(self) -> None:
+        self.assertEqual(api.parse_share_url(SHARE), ("AF1QipAlbum123", "SECRETKEY"))
+
+    def test_a_link_that_is_not_a_shared_album_is_refused(self) -> None:
+        with self.assertRaises(api.AlbumError):
+            api.parse_share_url("https://photos.google.com/photo/AF1QipX")
+
+    def test_a_page_gives_its_items_and_where_the_next_one_starts(self) -> None:
+        page = api.parse_response(reply([item("id1", "https://lh3/pw/A")], "TOKEN2"))
+        self.assertEqual(len(page["items"]), 1)
+        self.assertEqual(page["token"], "TOKEN2")
+
+    def test_the_last_page_says_so_by_having_no_token(self) -> None:
+        page = api.parse_response(reply([item("id9", "https://lh3/pw/Z")], None))
+        self.assertIsNone(page["token"])
+
+    def test_a_reply_we_cannot_read_is_an_error_not_an_empty_album(self) -> None:
+        """Silently returning nothing would look exactly like a finished
+        album, which is the failure that made scrolling untrustworthy."""
+        with self.assertRaises(api.AlbumError):
+            api.parse_response("")
+
+
+class TestTellingAVideoFromAPhotograph(unittest.TestCase):
+    def test_a_video_is_known_from_the_listing_not_from_its_url(self) -> None:
+        video = item("vid", "https://lh3/pw/V", video_ms=2740000, w=1920, h=1080)
+        photo = item("pic", "https://lh3/pw/P")
+        self.assertTrue(api.is_video(video))
+        self.assertFalse(api.is_video(photo))
+
+    def test_a_video_carries_its_length_and_its_size(self) -> None:
+        record = api.video_record(item("vid", "https://lh3/pw/V", video_ms=2740000,
+                                       w=1920, h=1080))
+        self.assertEqual(record["duration_ms"], 2740000)
+        self.assertEqual((record["width"], record["height"]), (1920, 1080))
+        self.assertEqual(record["url"], "https://lh3/pw/V")
+        self.assertEqual(record["mime_type"], "video/mp4")
+
+    def test_videos_are_kept_out_of_the_urls_the_scanner_reads(self) -> None:
+        """A video's URL serves its poster frame, so a video left among the
+        photo URLs would be scanned and filed as a photograph."""
+        payload = api.url_list_payload(SHARE_TITLE := "Gala", SHARE, [
+            item("p1", "https://lh3/pw/one"),
+            item("v1", "https://lh3/pw/vid", video_ms=44597),
+            item("p2", "https://lh3/pw/two"),
+        ])
+        self.assertEqual(payload["urls"], ["https://lh3/pw/one", "https://lh3/pw/two"])
+        self.assertEqual([v["url"] for v in payload["videos"]], ["https://lh3/pw/vid"])
+        self.assertEqual(payload["album_title"], SHARE_TITLE)
+        self.assertEqual(payload["album_url"], SHARE)
+
+    def test_an_item_with_no_media_url_is_skipped(self) -> None:
+        payload = api.url_list_payload("Gala", SHARE, [["id", None, 0], None])
+        self.assertEqual(payload["urls"], [])
+
+    def test_when_the_album_says_so_a_photograph_carries_its_date(self) -> None:
+        self.assertTrue(api.taken_at(item("p", "https://lh3/pw/x")).startswith("2026-"))
+        self.assertIsNone(api.taken_at(["p", ["u"], None]))
+
+
+class TestPagingThroughTheWholeAlbum(unittest.TestCase):
+    class FakeSession:
+        """Three pages, the last without a token."""
+
+        def __init__(self):
+            self.headers = {}
+            self.pages = [
+                reply([item(f"a{i}", f"https://lh3/pw/a{i}") for i in range(3)], "T1"),
+                reply([item(f"b{i}", f"https://lh3/pw/b{i}") for i in range(3)], "T2"),
+                reply([item("v", "https://lh3/pw/v", video_ms=1000)], None),
+            ]
+            self.tokens = []
+
+        def get(self, url, timeout=0):
+            return type("R", (), {
+                "text": '<title>Gala - Google Photos</title>"boq_photosuiserver_1.0"',
+                "raise_for_status": lambda self: None,
+            })()
+
+        def post(self, url, params=None, data=None, timeout=0):
+            sent = json.loads(json.loads(data["f.req"])[0][0][1])
+            self.tokens.append(sent[1])
+            body = self.pages[len(self.tokens) - 1]
+            return type("R", (), {"text": body, "raise_for_status": lambda self: None})()
+
+    def setUp(self) -> None:
+        self.session = self.FakeSession()
+        self._real = api._session
+        api._session = lambda: self.session
+
+    def tearDown(self) -> None:
+        api._session = self._real
+
+    def test_it_follows_the_token_until_the_album_runs_out(self) -> None:
+        title, items = api.enumerate_album(SHARE)
+        self.assertEqual(title, "Gala")
+        self.assertEqual(len(items), 7)
+        self.assertEqual(self.session.tokens, [None, "T1", "T2"])
+
+    def test_the_result_splits_into_photographs_and_videos(self) -> None:
+        title, items = api.enumerate_album(SHARE)
+        payload = api.url_list_payload(title, SHARE, items)
+        self.assertEqual(len(payload["urls"]), 6)
+        self.assertEqual(len(payload["videos"]), 1)
+
+    def test_an_album_that_never_stops_paging_is_an_error(self) -> None:
+        """Better to say so than to return a truncated album that looks whole
+        -- that is exactly how scrolling misled us."""
+        with self.assertRaises(api.AlbumError):
+            api.enumerate_album(SHARE, max_pages=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestWhereAGooglePhotosVideoPlays(unittest.TestCase):
+    """It plays at Google Photos, because it cannot play here."""
+
+    def setUp(self) -> None:
+        import photo_urls
+        self.urls = photo_urls
+
+    def test_the_viewer_sends_the_visitor_to_the_item_in_the_album(self) -> None:
+        page = self.urls.video_page_url(
+            "https://lh3.googleusercontent.com/pw/AP1GczVideo",
+            "https://photos.google.com/share/AF1QipAlbum123?key=SECRETKEY",
+            "AF1QipItem456",
+        )
+        self.assertEqual(
+            page,
+            "https://photos.google.com/share/AF1QipAlbum123/photo/AF1QipItem456?key=SECRETKEY",
+        )
+
+    def test_without_the_album_link_it_falls_back_to_the_media_url(self) -> None:
+        media = "https://lh3.googleusercontent.com/pw/AP1GczVideo"
+        self.assertEqual(self.urls.video_page_url(media, "", ""), media)
+
+    def test_there_is_no_frame_to_play_it_in(self) -> None:
+        """Its page refuses to be framed and its stream is tied to whoever
+        asked for it, so the viewer shows the poster and a way out."""
+        self.assertEqual(
+            self.urls.video_player_url("https://lh3.googleusercontent.com/pw/AP1GczVideo"),
+            "",
+        )
+
+    def test_a_drive_video_still_plays_in_place(self) -> None:
+        player = self.urls.video_player_url(
+            "https://drive.google.com/file/d/1oasknRkTJq4GW_aXLk5gawhV0fATMeWl/view"
+        )
+        self.assertIn("/preview", player)

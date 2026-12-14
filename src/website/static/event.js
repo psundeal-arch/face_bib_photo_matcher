@@ -259,9 +259,12 @@
   function openTile(tile, push) {
     if (!tile) return;
     openId = tile.dataset.id;
-    var isVideo = tile.dataset.kind === "video" && tile.dataset.player;
+    var isVideo = tile.dataset.kind === "video";
+    // Drive plays in a frame; Google Photos does not, so that video shows its
+    // poster here and plays where it lives.
+    var playsHere = isVideo && !!tile.dataset.player;
     if (image) {
-      if (isVideo) {
+      if (playsHere) {
         image.hidden = true;
         image.removeAttribute("src");
       } else {
@@ -273,7 +276,7 @@
     if (player) {
       // Dropping the src stops a video that is still playing when the viewer
       // moves on; leaving it would keep the sound going behind the next photo.
-      if (isVideo) {
+      if (playsHere) {
         player.hidden = false;
         player.src = tile.dataset.player;
       } else {

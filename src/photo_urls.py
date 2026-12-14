@@ -79,15 +79,43 @@ DRIVE_PAGE = "https://drive.google.com/file/d/{file_id}/view"
 
 
 def video_player_url(source_url: str) -> str:
-    """The embeddable player for a video, or "" if we cannot play it."""
+    """The embeddable player for a video, or "" if we cannot play it.
+
+    Drive plays in a frame. Google Photos does not: its page refuses to be
+    framed, and the stream its media URL redirects to is tied to the client
+    that asked for it -- fetched from anywhere else it answers 500. So a
+    Google Photos video shows its poster and its length here, and plays where
+    it lives.
+    """
     file_id = drive_file_id(source_url) if is_google_drive(source_url) else ""
     return DRIVE_PLAYER.format(file_id=file_id) if file_id else ""
 
 
-def video_page_url(source_url: str) -> str:
+_SHARE_ALBUM_RE = re.compile(r"^(https://photos\.google\.com/share/[A-Za-z0-9_-]+)")
+_SHARE_KEY_RE = re.compile(r"[?&](key=[A-Za-z0-9_-]+)")
+
+
+def photos_item_url(album_url: str, external_id: str) -> str:
+    """The page at Google Photos where one item of a shared album lives.
+
+    Built from the album's own share link, because the item page needs the
+    album and its key as well as the item: there is no URL for the item alone.
+    """
+    album = _SHARE_ALBUM_RE.match(str(album_url or ""))
+    if not album or not external_id:
+        return ""
+    key = _SHARE_KEY_RE.search(str(album_url or ""))
+    tail = f"?{key.group(1)}" if key else ""
+    return f"{album.group(1)}/photo/{external_id}{tail}"
+
+
+def video_page_url(source_url: str, album_url: str = "", external_id: str = "") -> str:
     """Where a visitor goes to download or open a video at its source."""
     file_id = drive_file_id(source_url) if is_google_drive(source_url) else ""
-    return DRIVE_PAGE.format(file_id=file_id) if file_id else source_url
+    if file_id:
+        return DRIVE_PAGE.format(file_id=file_id)
+    item = photos_item_url(album_url, external_id)
+    return item or source_url
 
 
 def photo_thumb_url(source_url: str) -> str:

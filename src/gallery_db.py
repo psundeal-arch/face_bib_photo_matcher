@@ -444,7 +444,7 @@ def photo_by_external_id(
 # re-scan, so a keyset on it needs no second sort column and no OFFSET --
 # which matters when one event holds 27,043 photos.
 _EVENT_PHOTOS_SQL = """
-SELECT p.photo_id, p.source_url, p.file_name, p.width, p.height,
+SELECT p.photo_id, p.source_url, p.external_id, p.file_name, p.width, p.height,
        p.media_index, p.taken_at, p.kind, p.duration_ms,
        a.title AS album_title, a.source_url AS album_url,
        (SELECT COUNT(*) FROM face f WHERE f.photo_id = p.photo_id) AS face_count
@@ -467,7 +467,7 @@ _EVENT_PHOTOS_SQL_NO_KIND = _EVENT_PHOTOS_SQL.replace(
 
 
 _ONE_PHOTO_SQL = """
-SELECT p.photo_id, p.source_url, p.file_name, p.width, p.height,
+SELECT p.photo_id, p.source_url, p.external_id, p.file_name, p.width, p.height,
        p.media_index, p.taken_at, p.kind, p.duration_ms,
        a.title AS album_title, a.source_url AS album_url,
        (SELECT COUNT(*) FROM face f WHERE f.photo_id = p.photo_id) AS face_count
@@ -582,7 +582,11 @@ def _media_record(row: sqlite3.Row) -> Dict[str, Any]:
         # Its poster is cached like any other image; the file itself is played
         # at the source and never passes through us.
         record["player_url"] = video_player_url(source_url)
-        record["download_url"] = video_page_url(source_url)
+        record["download_url"] = video_page_url(
+            source_url,
+            str(row["album_url"] or ""),
+            str(_column(row, "external_id") or ""),
+        )
     return record
 
 
