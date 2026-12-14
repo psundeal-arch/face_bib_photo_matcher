@@ -147,7 +147,14 @@ CREATE TABLE IF NOT EXISTS person_event (
   photo_count INTEGER NOT NULL DEFAULT 0,
   face_count  INTEGER NOT NULL DEFAULT 0,
   bib         TEXT,
+  -- How many of this person's faces were read with that number: the gallery
+  -- shows it, and it is the evidence behind the number.
+  bib_support INTEGER,
   division    TEXT,
+  -- The card's face as the clustering produced it. Needed because the albums
+  -- scanned before boxes were persisted (54% of faces) cannot have a crop
+  -- computed from the database -- only the sidecar knows where that face was.
+  rep_json    TEXT,
   PRIMARY KEY (person_id, event_id)
 );
 

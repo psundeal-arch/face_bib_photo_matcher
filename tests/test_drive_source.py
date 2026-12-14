@@ -1,5 +1,7 @@
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -197,3 +199,67 @@ class TestCredentials(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestApiKeyOnly(unittest.TestCase):
+    """A folder shared with anyone who has the link needs no account."""
+
+    def test_an_api_key_alone_is_enough_configuration(self) -> None:
+        self.assertIsNone(ds.load_credentials({"api_key": "AIzaTest"}))
+
+    def test_with_nothing_configured_the_message_names_every_option(self) -> None:
+        with self.assertRaises(ds.DriveError) as caught:
+            ds.load_credentials({})
+        message = str(caught.exception)
+        self.assertIn("drive.api_key", message)
+        self.assertIn("drive.service_account_file", message)
+
+    def test_the_key_travels_in_the_query_string(self) -> None:
+        session = FakeSession([FakeResponse(200, {"files": [], "incompleteSearch": False})])
+        client = ds.DriveClient(credentials=None, session=session, api_key="AIzaTest")
+
+        client.list_children("folder123")
+
+        _, _, kwargs = session.calls[0]
+        self.assertEqual(kwargs["params"]["key"], "AIzaTest")
+        self.assertNotIn("Authorization", kwargs["headers"])
+
+    def test_a_download_carries_the_key_too(self) -> None:
+        session = FakeSession([FakeResponse(200, b"\xff\xd8bytes")])
+        client = ds.DriveClient(credentials=None, session=session, api_key="AIzaTest")
+
+        client.download("file123")
+
+        _, _, kwargs = session.calls[0]
+        self.assertEqual(kwargs["params"]["key"], "AIzaTest")
+
+
+class TestApiKeySources(unittest.TestCase):
+    """config.yaml is committed, so the key is looked for elsewhere first."""
+
+    def test_the_environment_wins(self) -> None:
+        with patch.dict("os.environ", {"DRIVE_API_KEY": "from-env"}):
+            self.assertEqual(ds.api_key_from({"api_key": "inline"}), "from-env")
+
+    def test_a_file_outside_the_repo_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "drive_api_key"
+            key_file.write_text("from-file\n")
+            with patch.dict("os.environ", {}, clear=False):
+                os.environ.pop("DRIVE_API_KEY", None)
+                self.assertEqual(
+                    ds.api_key_from({"api_key_file": str(key_file), "api_key": "inline"}),
+                    "from-file",
+                )
+
+    def test_a_missing_key_file_says_which_path(self) -> None:
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("DRIVE_API_KEY", None)
+            with self.assertRaises(ds.DriveError) as caught:
+                ds.api_key_from({"api_key_file": "/no/such/key"})
+            self.assertIn("/no/such/key", str(caught.exception))
+
+    def test_an_inline_key_still_works(self) -> None:
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("DRIVE_API_KEY", None)
+            self.assertEqual(ds.api_key_from({"api_key": "inline"}), "inline")

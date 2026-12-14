@@ -21,16 +21,16 @@
             Marathon Race
             <select id="raceSelect" name="race_label" required>
               {% for race in race_options %}
-              <option value="{{ race.label }}" {% if race.label == default_race %}selected{% endif %}>
+              <option value="{{ race.label }}" data-has-bibs="{{ 1 if race.has_bibs else 0 }}" {% if race.label == default_race %}selected{% endif %}>
                 {{ race.label }}
               </option>
               {% endfor %}
             </select>
           </label>
 
-          <label>
+          <label id="bibField"{% if not has_bibs %} hidden{% endif %}>
             Bib Number
-            <input id="bibInput" name="bib_number" type="text" required placeholder="e.g. 315" />
+            <input id="bibInput" name="bib_number" type="text" placeholder="e.g. 315" />
           </label>
 
           <label>

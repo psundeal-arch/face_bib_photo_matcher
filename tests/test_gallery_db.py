@@ -1,0 +1,386 @@
+"""The website's read layer, exercised against a database built by hand.
+
+These tests are about what a visitor sees: the three ways into a photo
+(number, exact face, likeness), what is hidden when a photo disappears from
+its source, and the people gallery.
+"""
+
+import hashlib
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import gallery_db
+import index_db
+from vector_store import VectorStore
+
+
+def unit(*values: float) -> np.ndarray:
+    """A 512-d unit vector whose first few components are given."""
+    vec = np.zeros(512, dtype=np.float32)
+    for i, v in enumerate(values):
+        vec[i] = v
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm else vec
+
+
+def face_hash(tag: str) -> str:
+    return hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+
+class GalleryFixture(unittest.TestCase):
+    """One event, one album, photos with faces, numbers and vectors."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.db_path = root / "index.db"
+        self.store = VectorStore(root / "embeddings.f32")
+
+        conn = index_db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        conn.execute(
+            "INSERT INTO event (slug, label, bib_ocr_enabled) VALUES ('race', 'Race Day', 1)"
+        )
+        self.event_id = int(conn.execute("SELECT event_id FROM event").fetchone()[0])
+        conn.execute(
+            """INSERT INTO event (slug, label, bib_ocr_enabled)
+               VALUES ('picnic', 'Picnic', 0)"""
+        )
+        self.picnic_id = int(
+            conn.execute("SELECT event_id FROM event WHERE slug = 'picnic'").fetchone()[0]
+        )
+        conn.execute(
+            """INSERT INTO album (event_id, title, source_url, provider, report_file,
+                                  scan_state)
+               VALUES (?, 'Finish Line', 'https://photos.app.goo.gl/album', 'google_photos',
+                       'race.json', 'ready')""",
+            (self.event_id,),
+        )
+        self.album_id = int(conn.execute("SELECT album_id FROM album").fetchone()[0])
+
+        # Four faces: two of one person, one of another, plus a photo with a
+        # number and no face at all.
+        self.vectors = {
+            "a1": unit(1.0, 0.05),
+            "a2": unit(0.95, 0.2),
+            "b1": unit(0.0, 1.0),
+        }
+        images = [
+            {
+                "source_url": "https://photos.example/p1",
+                "file_name": "p1.jpg",
+                "width": 4000,
+                "height": 3000,
+                "faces": [
+                    {
+                        "face_hash": face_hash("a1"),
+                        "det_score": 0.9,
+                        "bbox": [100, 100, 200, 220],
+                        "embedding": self.vectors["a1"].tolist(),
+                    }
+                ],
+                "bib_numbers": [{"number": "1234", "confidence": 0.9}],
+            },
+            {
+                "source_url": "https://photos.example/p2",
+                "file_name": "p2.jpg",
+                "width": 4000,
+                "height": 3000,
+                "faces": [
+                    {
+                        "face_hash": face_hash("a2"),
+                        "det_score": 0.8,
+                        "bbox": [300, 150, 400, 270],
+                        "embedding": self.vectors["a2"].tolist(),
+                    },
+                    {
+                        "face_hash": face_hash("b1"),
+                        "det_score": 0.7,
+                        "bbox": [900, 150, 1000, 270],
+                        "embedding": self.vectors["b1"].tolist(),
+                    },
+                ],
+            },
+            {
+                # A number read off a back, with no face found in the photo.
+                "source_url": "https://photos.example/p3",
+                "file_name": "p3.jpg",
+                "faces": [],
+                "bib_numbers": [{"number": "1234", "confidence": 0.8}],
+            },
+            {
+                "source_url": "https://photos.example/gone",
+                "file_name": "gone.jpg",
+                "status": "unavailable",
+                "faces": [],
+                "bib_numbers": [{"number": "1234", "confidence": 0.8}],
+            },
+        ]
+        index_db.write_images(conn, self.store, self.album_id, images)
+        conn.commit()
+        self.conn = gallery_db.connect(self.db_path)
+        self.addCleanup(self.conn.close)
+
+
+class TestEventLookup(GalleryFixture):
+    def test_an_event_is_found_by_the_label_the_site_uses(self) -> None:
+        event = gallery_db.event_by_label(self.conn, "Race Day")
+        self.assertIsNotNone(event)
+        self.assertEqual(int(event["event_id"]), self.event_id)
+
+    def test_an_unknown_label_is_not_an_error(self) -> None:
+        self.assertIsNone(gallery_db.event_by_label(self.conn, "No Such Race"))
+
+    def test_an_event_without_numbers_says_so(self) -> None:
+        self.assertTrue(gallery_db.event_has_bibs(self.conn, self.event_id))
+        self.assertFalse(gallery_db.event_has_bibs(self.conn, self.picnic_id))
+
+
+class TestMatching(GalleryFixture):
+    def match(self, bib="", hashes=None, embeddings=None, threshold=1.0):
+        return gallery_db.match_in_event(
+            self.conn,
+            self.store,
+            self.event_id,
+            bib_number=bib,
+            query_face_hashes=hashes or [],
+            query_embeddings=embeddings or [],
+            embedding_threshold=threshold,
+        )
+
+    def photos(self, result):
+        return {m["source_url"].rsplit("/", 1)[-1] for m in result["matches"]}
+
+    def test_a_number_finds_photos_with_no_face_in_them(self) -> None:
+        result = self.match(bib="1234")
+        self.assertEqual(self.photos(result), {"p1", "p3"})
+        self.assertTrue(all(m["bib_match"] for m in result["matches"]))
+
+    def test_a_photo_gone_from_its_source_is_never_offered(self) -> None:
+        self.assertNotIn("gone", self.photos(self.match(bib="1234")))
+
+    def test_an_exact_face_matches_without_any_vector_search(self) -> None:
+        result = self.match(hashes=[face_hash("b1")])
+        self.assertEqual(self.photos(result), {"p2"})
+        match = result["matches"][0]
+        self.assertTrue(match["hash_match"])
+        self.assertEqual(match["candidate_face_hash"], face_hash("b1"))
+
+    def test_a_likeness_finds_the_same_person_in_another_photo(self) -> None:
+        result = self.match(embeddings=[self.vectors["a1"]])
+        self.assertEqual(self.photos(result), {"p1", "p2"})
+        for match in result["matches"]:
+            self.assertTrue(match["embedding_match"])
+            self.assertLessEqual(match["embedding_distance"], 1.0)
+
+    def test_a_stricter_threshold_drops_the_looser_likeness(self) -> None:
+        result = self.match(embeddings=[self.vectors["a1"]], threshold=0.1)
+        self.assertEqual(self.photos(result), {"p1"})
+
+    def test_the_distance_is_the_same_number_the_old_scan_showed(self) -> None:
+        result = self.match(embeddings=[self.vectors["a1"]])
+        by_photo = {m["source_url"].rsplit("/", 1)[-1]: m for m in result["matches"]}
+        expected = float(
+            np.linalg.norm(self.vectors["a1"] - self.vectors["a2"])
+        )
+        self.assertAlmostEqual(by_photo["p2"]["embedding_distance"], expected, places=4)
+
+    def test_a_threshold_converts_to_the_same_cut_in_cosine(self) -> None:
+        # |a-b|^2 = 2 - 2cos for unit vectors, which is what lets the search
+        # run as a dot product without moving the cut.
+        for threshold in (0.5, 1.0, 1.2):
+            cosine = gallery_db.cosine_floor(threshold)
+            self.assertAlmostEqual(gallery_db.l2_from_cosine(cosine), threshold, places=6)
+
+    def test_all_three_ways_in_report_on_the_same_photo_once_each(self) -> None:
+        result = self.match(
+            bib="1234", hashes=[face_hash("a1")], embeddings=[self.vectors["a1"]]
+        )
+        p1 = [m for m in result["matches"] if m["source_url"].endswith("p1")]
+        self.assertEqual(len(p1), 1)
+        self.assertTrue(p1[0]["bib_match"] and p1[0]["hash_match"] and p1[0]["embedding_match"])
+
+    def test_nothing_asked_means_nothing_found(self) -> None:
+        self.assertEqual(self.match()["matches"], [])
+
+    def test_the_records_carry_what_the_pages_above_render(self) -> None:
+        match = self.match(bib="1234")["matches"][0]
+        for key in (
+            "report_file", "album_url", "album_title", "image_name", "source_url",
+            "media_index", "bib_match", "face_id", "candidate_face_hash",
+            "hash_match", "embedding_match", "embedding_distance",
+        ):
+            self.assertIn(key, match)
+
+    def test_an_album_still_scanning_is_not_searched(self) -> None:
+        self.conn.close()
+        writable = index_db.open_db(self.db_path)
+        writable.execute("UPDATE album SET scan_state = 'scanning'")
+        writable.commit()
+        writable.close()
+        self.conn = gallery_db.connect(self.db_path)
+        self.assertEqual(self.match(bib="1234")["matches"], [])
+
+
+class TestPersons(GalleryFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        sidecar = Path(self.tmp.name) / "race.persons.json"
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "album_title": "Finish Line",
+                    "person_count": 2,
+                    "persons": [
+                        {
+                            "person_id": "person-a",
+                            "face_count": 2,
+                            "photo_count": 2,
+                            "bib": {"number": "1234", "support": 2},
+                            "division": "Open",
+                            "face_hashes": [face_hash("a1"), face_hash("a2")],
+                            "representative": {
+                                "image_name": "p1.jpg",
+                                "source_url": "https://photos.example/p1",
+                                "face_crop": "deadbeef" * 2,
+                            },
+                            "photos": [
+                                {
+                                    "source_url": "https://photos.example/p1",
+                                    "face_hashes": [face_hash("a1")],
+                                },
+                                {
+                                    "source_url": "https://photos.example/p2",
+                                    "face_hashes": [face_hash("a2")],
+                                },
+                            ],
+                        },
+                        {
+                            "person_id": "person-b",
+                            "face_count": 1,
+                            "photo_count": 1,
+                            "face_hashes": [face_hash("b1")],
+                            "representative": {},
+                            "photos": [
+                                {
+                                    "source_url": "https://photos.example/p2",
+                                    "face_hashes": [face_hash("b1")],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            )
+        )
+        writable = index_db.open_db(self.db_path)
+        index_db.ingest_persons(writable, sidecar, self.event_id)
+        writable.commit()
+        writable.close()
+        self.conn.close()
+        self.conn = gallery_db.connect(self.db_path)
+
+    def test_the_gallery_lists_everyone_most_photographed_first(self) -> None:
+        persons = gallery_db.persons_for_event(self.conn, self.event_id)
+        self.assertEqual([p["pid"] for p in persons], ["person-a", "person-b"])
+        self.assertEqual(persons[0]["bib"], {"number": "1234", "support": 2})
+        self.assertIsNone(persons[1]["bib"])
+
+    def test_the_count_matches_the_list(self) -> None:
+        self.assertEqual(
+            gallery_db.person_count(self.conn, self.event_id),
+            len(gallery_db.persons_for_event(self.conn, self.event_id)),
+        )
+
+    def test_a_card_keeps_the_crop_the_clustering_chose(self) -> None:
+        persons = gallery_db.persons_for_event(self.conn, self.event_id)
+        self.assertEqual(persons[0]["representative"]["face_crop"], "deadbeef" * 2)
+
+    def test_a_card_without_a_stored_crop_gets_one_from_the_face_box(self) -> None:
+        rep = gallery_db.persons_for_event(self.conn, self.event_id)[1]["representative"]
+        self.assertTrue(rep.get("face_crop") or rep.get("face_box"))
+        self.assertEqual(rep["image_name"], "p2.jpg")
+
+    def test_a_person_page_lists_their_photos(self) -> None:
+        person = gallery_db.person_detail(self.conn, self.event_id, "person-a")
+        self.assertIsNotNone(person)
+        self.assertEqual(
+            [p["image_name"] for p in person["photos"]], ["p1.jpg", "p2.jpg"]
+        )
+        self.assertTrue(person["photos"][0]["preview_url"])
+        self.assertTrue(person["photos"][0]["download_url"])
+
+    def test_an_old_shared_link_still_opens_the_right_person(self) -> None:
+        person = gallery_db.person_detail(self.conn, self.event_id, "race::person-a")
+        self.assertIsNotNone(person)
+        self.assertEqual(person["person_id"], "person-a")
+
+    def test_an_unknown_person_is_not_found(self) -> None:
+        self.assertIsNone(gallery_db.person_detail(self.conn, self.event_id, "nobody"))
+
+
+class TestPhotoLookup(GalleryFixture):
+    def test_a_photo_is_found_by_the_id_its_source_gave_it(self) -> None:
+        writable = index_db.open_db(self.db_path)
+        writable.execute(
+            "UPDATE photo SET external_id = 'drive-file-1' WHERE file_name = 'p1.jpg'"
+        )
+        writable.commit()
+        writable.close()
+        conn = gallery_db.connect(self.db_path)
+        row = gallery_db.photo_by_external_id(conn, "drive-file-1")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["file_name"], "p1.jpg")
+
+    def test_an_id_that_is_not_in_the_index_is_refused(self) -> None:
+        # The serving route exists to avoid fetching whatever it is asked to.
+        self.assertIsNone(
+            gallery_db.photo_by_external_id(self.conn, "someone-elses-file")
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestEventWithoutNumbers(GalleryFixture):
+    """At a picnic every number is a year on a T-shirt."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        writable = index_db.open_db(self.db_path)
+        writable.execute(
+            """INSERT INTO person (person_id, created_at, status)
+               VALUES ('picnic-person', '2026-01-01', 'active')"""
+        )
+        writable.execute(
+            """INSERT INTO person_event (person_id, event_id, photo_count, face_count,
+                                         bib, bib_support, division)
+               VALUES ('picnic-person', ?, 3, 3, '2016', 2, 'Open')""",
+            (self.picnic_id,),
+        )
+        writable.commit()
+        writable.close()
+        self.conn.close()
+        self.conn = gallery_db.connect(self.db_path)
+
+    def test_the_gallery_shows_no_number_for_such_an_event(self) -> None:
+        person = gallery_db.persons_for_event(self.conn, self.picnic_id)[0]
+        self.assertIsNone(person["bib"])
+        self.assertIsNone(person["division"])
+
+    def test_the_person_page_shows_none_either(self) -> None:
+        person = gallery_db.person_detail(self.conn, self.picnic_id, "picnic-person")
+        self.assertIsNone(person["bib"])
+
+    def test_an_event_that_does_read_numbers_still_shows_them(self) -> None:
+        persons = gallery_db.persons_for_event(self.conn, self.event_id)
+        self.assertTrue(all("bib" in p for p in persons))

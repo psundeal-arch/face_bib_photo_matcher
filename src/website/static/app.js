@@ -1,5 +1,23 @@
 const form = document.getElementById("matchForm");
 const bibInput = document.getElementById("bibInput");
+const bibField = document.getElementById("bibField");
+const raceSelect = document.getElementById("raceSelect");
+
+function raceReadsBibs() {
+  // A picnic album has no numbers in it: asking for one is a dead end.
+  if (!raceSelect) return true;
+  const option = raceSelect.selectedOptions[0];
+  return !option || option.dataset.hasBibs !== "0";
+}
+
+function syncBibField() {
+  const reads = raceReadsBibs();
+  if (bibField) bibField.hidden = !reads;
+  if (!reads && bibInput) bibInput.value = "";
+}
+
+if (raceSelect) raceSelect.addEventListener("change", syncBibField);
+syncBibField();
 const embeddingThresholdInput = document.getElementById("embeddingThresholdInput");
 const fileInput = document.getElementById("fileInput");
 const uploadBlock = document.getElementById("uploadBlock");
@@ -133,7 +151,7 @@ form.addEventListener("submit", async (e) => {
   clearMatches();
 
   const bib = bibInput.value.trim();
-  if (!bib) {
+  if (!bib && raceReadsBibs()) {
     setStatus("Please enter bib number.");
     return;
   }

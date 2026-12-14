@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -98,6 +99,27 @@ def file_url(file_id: str) -> str:
 # credentials
 
 
+def api_key_from(config: Optional[Dict[str, Any]] = None) -> str:
+    """The API key, from wherever it is kept.
+
+    config.yaml is committed, so a key written there would be committed with
+    it. The environment comes first, then a file outside the repository; an
+    inline key still works for a throwaway, which is why it is last and not
+    an error.
+    """
+    config = drive_config() if config is None else config
+    from_env = os.environ.get("DRIVE_API_KEY", "").strip()
+    if from_env:
+        return from_env
+    key_file = str(config.get("api_key_file") or "").strip()
+    if key_file:
+        path = Path(key_file).expanduser()
+        if not path.is_file():
+            raise DriveError(f"drive.api_key_file not found: {path}")
+        return path.read_text(encoding="utf-8").strip()
+    return str(config.get("api_key") or "").strip()
+
+
 def load_credentials(config: Optional[Dict[str, Any]] = None) -> Any:
     """Credentials for an unattended process.
 
@@ -105,6 +127,9 @@ def load_credentials(config: Optional[Dict[str, Any]] = None) -> Any:
     domain (domain-wide delegation), which sees everything that user sees and
     needs no folder shared with the service account's own address. Failing
     that, a saved user refresh token.
+
+    Returns None when only an API key is configured: a folder shared with
+    anyone who has the link needs no account at all.
     """
     config = config or drive_config()
 
@@ -113,9 +138,12 @@ def load_credentials(config: Optional[Dict[str, Any]] = None) -> Any:
     sa_file = str(config.get("service_account_file") or "").strip()
     token_file = str(config.get("oauth_token_file") or "").strip()
     if not sa_file and not token_file:
+        if api_key_from(config):
+            return None
         raise DriveError(
-            "no Drive credentials configured: set drive.service_account_file or "
-            "drive.oauth_token_file in config.yaml"
+            "no Drive credentials configured: set drive.api_key for a folder shared "
+            "with anyone who has the link, or drive.service_account_file / "
+            "drive.oauth_token_file for a private one"
         )
     path = Path(sa_file or token_file).expanduser()
     if not path.is_file():
@@ -166,16 +194,31 @@ def drive_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
 class DriveClient:
     """Thin REST client. Holds the token and retries the retryable."""
 
-    def __init__(self, credentials: Any = None, session: Any = None, max_retries: int = 5) -> None:
+    def __init__(
+        self,
+        credentials: Any = None,
+        session: Any = None,
+        max_retries: int = 5,
+        api_key: str = "",
+    ) -> None:
         self._credentials = credentials
         self._session = session
         self.max_retries = max_retries
+        # A folder shared with anyone who has the link can be read with an API
+        # key alone -- no account, no token, nothing to refresh. Private
+        # folders still need credentials.
+        self.api_key = str(api_key or "").strip()
 
     def _request(self, method: str, url: str, **kwargs: Any) -> Any:
         if self._session is None:
             import requests
 
             self._session = requests.Session()
+
+        if self.api_key:
+            params = dict(kwargs.pop("params", {}) or {})
+            params.setdefault("key", self.api_key)
+            kwargs["params"] = params
 
         delay = 1.0
         last_error = ""
@@ -199,7 +242,7 @@ class DriveClient:
     def _auth_header(self) -> Dict[str, str]:
         creds = self._credentials
         if creds is None:
-            return {}
+            return {}  # an API key travels in the query string, not a header
         token = getattr(creds, "token", None)
         if not getattr(creds, "valid", True) or token is None:
             try:
@@ -337,7 +380,10 @@ def default_client() -> DriveClient:
     """One client per process, built on first use."""
     global _DEFAULT_CLIENT
     if _DEFAULT_CLIENT is None:
-        _DEFAULT_CLIENT = DriveClient(load_credentials())
+        config = drive_config()
+        _DEFAULT_CLIENT = DriveClient(
+            load_credentials(config), api_key=api_key_from(config)
+        )
     return _DEFAULT_CLIENT
 
 
@@ -372,10 +418,20 @@ def cmd_check(args: argparse.Namespace) -> int:
     config = drive_config()
     print(f"config: {config or '(no drive section in config.yaml)'}")
     creds = load_credentials(config)
-    client = DriveClient(creds)
-    who = client._request("GET", f"{DRIVE_API}/about", params={"fields": "user(emailAddress)"})
-    email = (who.json().get("user") or {}).get("emailAddress", "?")
-    print(f"authenticated as {email}")
+    key = api_key_from(config)
+    client = DriveClient(creds, api_key=key)
+    if creds is None:
+        # An API key belongs to no account, so there is no "who am I" to ask;
+        # reading the folder is the only check that means anything.
+        print("using an API key (no account): the folder must be shared with anyone")
+        if not args.folder:
+            print("pass --folder to check that the key can read it")
+    else:
+        who = client._request(
+            "GET", f"{DRIVE_API}/about", params={"fields": "user(emailAddress)"}
+        )
+        email = (who.json().get("user") or {}).get("emailAddress", "?")
+        print(f"authenticated as {email}")
     if args.folder:
         folder_id = folder_id_from(args.folder)
         first = next(iter(list_images(client, folder_id)), None)

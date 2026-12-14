@@ -197,6 +197,49 @@ class VectorStore:
             out.append((int(offset[i]) if offset is not None else int(i), score))
         return out
 
+    def search_above(
+        self,
+        query: np.ndarray,
+        min_score: float,
+        rows: RowSelector = None,
+        limit: Optional[int] = None,
+    ) -> List[Tuple[int, float]]:
+        """Every row at or above `min_score`, best first.
+
+        `search` answers "the best k"; a gallery lookup wants "everyone who
+        could be this person", which is a threshold, not a count. Scoring is
+        the same matrix multiply -- only the selection differs.
+
+        `limit` caps a pathological query (a blurred face can sit near many
+        others) at a fixed amount of work rather than an unbounded list.
+        """
+        mm = self._memmap()
+        if mm is None:
+            return []
+
+        q = l2_normalize(query)
+        if q.shape[1] != self.dim:
+            raise VectorStoreError(f"expected a {self.dim}-d query, got {q.shape[1]}-d")
+        if q.shape[0] > 1:
+            q = l2_normalize(q.mean(axis=0))
+        q = q[0]
+
+        block, offset = self._select(mm, rows)
+        if block.shape[0] == 0:
+            return []
+
+        scores = block @ q
+        hits = np.nonzero(scores >= float(min_score))[0]
+        if hits.size == 0:
+            return []
+        hits = hits[np.argsort(-scores[hits])]
+        if limit is not None and hits.size > int(limit):
+            hits = hits[: int(limit)]
+        return [
+            (int(offset[i]) if offset is not None else int(i), float(scores[i]))
+            for i in hits
+        ]
+
     def _select(
         self, mm: np.memmap, rows: RowSelector
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:

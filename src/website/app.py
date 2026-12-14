@@ -27,7 +27,9 @@ from flask import Flask, jsonify, render_template, request, send_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app_config import get_section, load_yaml_config
+import gallery_db
 from image_io import DEFAULT_MAX_LONG_EDGE, decode_image_bgr
+from vector_store import VectorStore
 from photo_urls import (
     drive_file_id,
     photo_download_url,
@@ -50,6 +52,8 @@ STATIC_IMAGES_DIR = APP_DIR / "static" / "images"
 # Gallery tiles render a face crop cut from the full photo. Serving the crop
 # instead of the photo takes each tile from ~1.2MB to ~15KB.
 FACE_CROP_CACHE_DIR = Path(tempfile.gettempdir()) / "fbpm_face_crops"
+# Drive serves no usable image URL, so previews are fetched once and kept here.
+PHOTO_CACHE_DIR = Path(tempfile.gettempdir()) / "fbpm_photos"
 FACE_CROP_PX = 320  # tile is ~166 CSS px; 320 stays sharp at 2x DPR
 FACE_CROP_JPEG_QUALITY = 82
 _face_crop_locks: Dict[str, threading.Lock] = {}
@@ -86,13 +90,10 @@ def shortname(value: Any) -> str:
 
 _face_app_lock = threading.Lock()
 _face_app: Optional[object] = None
-_report_cache_lock = threading.Lock()
-_report_cache: Dict[str, Dict[str, Any]] = {}
+_VECTOR_STORE: Any = None
 _download_jobs_lock = threading.Lock()
 _download_jobs: Dict[str, Dict[str, Any]] = {}
 DOWNLOAD_JOB_TTL_SECONDS = 60 * 60
-_persons_cache_lock = threading.Lock()
-_persons_cache: Dict[str, Dict[str, Any]] = {}
 
 
 def _load_website_config() -> Dict[str, Any]:
@@ -335,220 +336,136 @@ def get_face_embedding(face: Any) -> Optional[np.ndarray]:
     return np.asarray(embedding_raw, dtype=np.float32)
 
 
-def has_bib(image_entry: Dict[str, Any], bib_number: str) -> bool:
-    bibs = image_entry.get("bib_numbers", [])
-    if not isinstance(bibs, list):
-        return False
-    for item in bibs:
-        if isinstance(item, dict) and str(item.get("number")) == bib_number:
-            return True
-    return False
+def index_db_path() -> Path:
+    """Where the index database lives (beside the reports, by default)."""
+    raw = _cfg_str("WEBSITE_INDEX_DB", "index_db", "index.db")
+    path = Path(raw)
+    return path if path.is_absolute() else (REPO_ROOT / path).resolve()
 
 
-def load_report_files(reports_dir: Path) -> List[Path]:
-    if not reports_dir.exists():
-        return []
-    return sorted([p for p in reports_dir.glob("*.json") if p.is_file()])
+def gallery_connection() -> Any:
+    path = index_db_path()
+    if not gallery_db.database_exists(path):
+        raise RuntimeError(
+            f"index database not found at {path}; build it with src/index_db.py ingest"
+        )
+    return gallery_db.connect(path)
 
 
-def load_report_payloads_cached(report_files: List[Path]) -> List[tuple[Path, Dict[str, Any]]]:
-    payloads: List[tuple[Path, Dict[str, Any]]] = []
-    with _report_cache_lock:
-        for report_path in report_files:
-            try:
-                stat = report_path.stat()
-            except Exception:
-                continue
-            cache_key = str(report_path.resolve())
-            mtime = float(stat.st_mtime)
-            cached = _report_cache.get(cache_key)
-            if cached and float(cached.get("mtime", -1.0)) == mtime and isinstance(
-                cached.get("payload"), dict
-            ):
-                payloads.append((report_path, cached["payload"]))
-                continue
-            try:
-                payload = json.loads(report_path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            _report_cache[cache_key] = {"mtime": mtime, "payload": payload}
-            payloads.append((report_path, payload))
-    return payloads
+def vector_store() -> Any:
+    global _VECTOR_STORE
+    if _VECTOR_STORE is None:
+        _VECTOR_STORE = VectorStore(index_db_path().parent / "embeddings.f32")
+    return _VECTOR_STORE
 
 
-def load_persons_index_cached(sidecar_path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        stat = sidecar_path.stat()
-    except Exception:
-        return None
-    cache_key = str(sidecar_path.resolve())
-    mtime = float(stat.st_mtime)
-    with _persons_cache_lock:
-        cached = _persons_cache.get(cache_key)
-        if cached and float(cached.get("mtime", -1.0)) == mtime and isinstance(cached.get("payload"), dict):
-            return cached["payload"]
-        try:
-            payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-        if not isinstance(payload, dict):
-            return None
-        _persons_cache[cache_key] = {"mtime": mtime, "payload": payload}
-        return payload
-
-
-def load_race_persons(race_label: Optional[str]) -> tuple[List[Dict[str, Any]], str]:
-    """Return (persons, resolved_race). Each person carries a composite `pid`.
-
-    Persons come from `<report_stem>.persons.json` sidecar files (built offline by
-    build_person_index.py) for every report in the race's reports dir.
-    """
-    reports_dir, resolved_race = resolve_reports_dir_by_race(race_label)
-    persons: List[Dict[str, Any]] = []
-    if not reports_dir.exists():
-        return persons, resolved_race
-
-    for sidecar in sorted(reports_dir.glob("*.persons.json")):
-        index = load_persons_index_cached(sidecar)
-        if index is None:
-            continue
-        report_stem = sidecar.name[: -len(".persons.json")]
-        album_title = index.get("album_title") or ""
-        for person in index.get("persons", []):
-            if not isinstance(person, dict):
-                continue
-            person_id = str(person.get("person_id") or "")
-            if not person_id:
-                continue
-            enriched = dict(person)
-            enriched["pid"] = f"{report_stem}::{person_id}"
-            enriched["album_title"] = album_title
-            persons.append(enriched)
-
-    persons.sort(key=lambda p: (-int(p.get("photo_count", 0)), -int(p.get("face_count", 0))))
-    return persons, resolved_race
-
-
-def find_race_person(race_label: Optional[str], pid: str) -> tuple[Optional[Dict[str, Any]], str]:
-    persons, resolved_race = load_race_persons(race_label)
-    for person in persons:
-        if person.get("pid") == pid:
-            return person, resolved_race
-    return None, resolved_race
-
-
-def match_against_reports(
-    reports_dir: Path,
-    bib_number: str,
-    query_face_hashes: List[str],
-    query_embeddings: List[np.ndarray],
-    embedding_threshold: float,
-    max_results: int,
-) -> Dict[str, Any]:
-    report_files = load_report_files(reports_dir)
-    report_payloads = load_report_payloads_cached(report_files)
-    matches: List[Dict[str, Any]] = []
-    scanned_entries = 0
-
-    for report_path, payload in report_payloads:
-        album = payload.get("album", {})
-        images = payload.get("images", [])
-        if not isinstance(images, list):
-            continue
-
-        for image in images:
-            if not isinstance(image, dict):
-                continue
-            bib_match = has_bib(image, bib_number)
-
-            faces = image.get("faces", [])
-            if not isinstance(faces, list):
-                faces = []
-            if bib_match and len(faces) == 0:
-                matches.append(
-                    {
-                        "report_file": report_path.name,
-                        "album_url": album.get("album_url"),
-                        "album_title": album.get("album_title"),
-                        "image_name": resolve_image_name(image),
-                        "source_url": image.get("source_url"),
-                        "media_index": image.get("media_index"),
-                        "bib_match": True,
-                        "face_id": None,
-                        "candidate_face_hash": None,
-                        "hash_match": False,
-                        "embedding_match": False,
-                        "embedding_distance": None,
-                    }
-                )
-                continue
-
-            for face in faces:
-                if not isinstance(face, dict):
-                    continue
-
-                scanned_entries += 1
-                cand_hash = face.get("face_hash")
-                hash_match = bool(
-                    isinstance(cand_hash, str) and cand_hash in query_face_hashes
-                )
-                cand_embedding_raw = face.get("embedding")
-                embedding_distance: Optional[float] = None
-                embedding_match = False
-                if query_embeddings and isinstance(cand_embedding_raw, list):
-                    try:
-                        cand_embedding = np.asarray(cand_embedding_raw, dtype=np.float32)
-                        distances = []
-                        for q_emb in query_embeddings:
-                            if cand_embedding.shape == q_emb.shape and cand_embedding.size > 0:
-                                distances.append(float(np.linalg.norm(q_emb - cand_embedding)))
-                        if distances:
-                            embedding_distance = min(distances)
-                            embedding_match = embedding_distance <= embedding_threshold
-                    except Exception:
-                        embedding_distance = None
-
-                # Keep result when either bib matches or face similarity matches.
-                if (not bib_match) and (not hash_match) and (not embedding_match):
-                    continue
-
-                matches.append(
-                    {
-                        "report_file": report_path.name,
-                        "album_url": album.get("album_url"),
-                        "album_title": album.get("album_title"),
-                        "image_name": resolve_image_name(image),
-                        "source_url": image.get("source_url"),
-                        "media_index": image.get("media_index"),
-                        "bib_match": bib_match,
-                        "face_id": face.get("face_id"),
-                        "candidate_face_hash": cand_hash,
-                        "hash_match": hash_match,
-                        "embedding_match": embedding_match,
-                        "embedding_distance": (
-                            round(float(embedding_distance), 6) if embedding_distance is not None else None
-                        ),
-                    }
-                )
-
-    matches.sort(
+def sort_matches(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Number first, then an exact face, then likeness by distance."""
+    return sorted(
+        matches,
         key=lambda m: (
             not bool(m["bib_match"]),
             not bool(m["hash_match"]),
             not bool(m["embedding_match"]),
             m["embedding_distance"] is None,
             float(m["embedding_distance"]) if m["embedding_distance"] is not None else 999.0,
-        )
+        ),
     )
-    return {
-        "reports_scanned": len(report_files),
-        "candidate_faces_scanned": scanned_entries,
-        # Do not truncate here; truncation before image-level aggregation can
-        # hide face-only matches when bib matches are numerous.
-        "matches": matches,
-    }
+
+
+def match_in_race(
+    race_label: str,
+    bib_number: str,
+    query_face_hashes: List[str],
+    query_embeddings: List[np.ndarray],
+    embedding_threshold: float,
+) -> Dict[str, Any]:
+    """Every photo in one race matching a number, a known face, or a likeness.
+
+    This used to parse every album's JSON into memory and loop over every
+    embedding in Python. The relational part is SQL now and the likeness part
+    is one matrix multiply; the records it returns are unchanged.
+    """
+    conn = gallery_connection()
+    event = gallery_db.event_by_label(conn, race_label)
+    if event is None:
+        return {"reports_scanned": 0, "candidate_faces_scanned": 0, "matches": []}
+
+    result = gallery_db.match_in_event(
+        conn,
+        vector_store(),
+        int(event["event_id"]),
+        bib_number=bib_number,
+        query_face_hashes=query_face_hashes,
+        query_embeddings=query_embeddings,
+        embedding_threshold=embedding_threshold,
+    )
+    # Not truncated here: cutting before images are aggregated can hide a
+    # face-only match behind a crowd of number matches.
+    result["matches"] = sort_matches(result["matches"])
+    return result
+
+
+def event_for_race(race_label: Optional[str]) -> tuple[Optional[Any], str]:
+    """The event row for a race label, and the label actually used."""
+    race_map, default_race = load_race_reports_config()
+    resolved = race_label if race_label in race_map else default_race
+    try:
+        conn = gallery_connection()
+    except Exception:
+        return None, resolved
+    return gallery_db.event_by_label(conn, resolved), resolved
+
+
+def load_race_persons(race_label: Optional[str]) -> tuple[List[Dict[str, Any]], str]:
+    """Everyone in a race, most photographed first.
+
+    These came from `*.persons.json` sidecars, which the site parsed and held
+    in memory. The sidecars are still written, as an archive and as the input
+    to the import, but the gallery reads the database now -- which is also
+    what makes a person id permanent instead of a value recomputed from
+    whichever face happened to score highest.
+    """
+    event, resolved = event_for_race(race_label)
+    if event is None:
+        return [], resolved
+    return (
+        gallery_db.persons_for_event(gallery_connection(), int(event["event_id"])),
+        resolved,
+    )
+
+
+def find_race_person(race_label: Optional[str], pid: str) -> tuple[Optional[Dict[str, Any]], str]:
+    event, resolved = event_for_race(race_label)
+    if event is None:
+        return None, resolved
+    return (
+        gallery_db.person_detail(gallery_connection(), int(event["event_id"]), pid),
+        resolved,
+    )
+
+
+def race_has_bibs(race_label: str) -> bool:
+    """Whether this race reads numbers at all.
+
+    A picnic album has no bibs in it, so the number box, the badges and the
+    division filter are not just empty there -- they are misleading, and the
+    search form refuses to submit without one.
+    """
+    event, _ = event_for_race(race_label)
+    if event is None:
+        return True
+    try:
+        return gallery_db.event_has_bibs(gallery_connection(), int(event["event_id"]))
+    except Exception:
+        return True
+
+
+def count_race_persons_for_label(race_label: str) -> int:
+    event, _ = event_for_race(race_label)
+    if event is None:
+        return 0
+    return gallery_db.person_count(gallery_connection(), int(event["event_id"]))
 
 
 def build_match_images(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -896,20 +813,6 @@ def create_download_zip_job(match_items: List[Dict[str, Any]]) -> str:
     return job_id
 
 
-def count_race_persons(reports_dir: Path) -> int:
-    if not reports_dir.exists():
-        return 0
-    total = 0
-    for sidecar in reports_dir.glob("*.persons.json"):
-        index = load_persons_index_cached(sidecar)
-        if isinstance(index, dict):
-            try:
-                total += int(index.get("person_count", 0))
-            except Exception:
-                continue
-    return total
-
-
 @app.get("/")
 def cover_page() -> Any:
     race_map, default_race = load_race_reports_config()
@@ -919,8 +822,9 @@ def cover_page() -> Any:
             {
                 "label": label,
                 "path": str(path),
+                "has_bibs": race_has_bibs(label),
                 "cover_image_url": resolve_race_cover_image_url(label),
-                "person_count": count_race_persons(path),
+                "person_count": count_race_persons_for_label(label),
             }
         )
     return render_template(
@@ -1073,6 +977,79 @@ def face_crop() -> Any:
     return response
 
 
+PHOTO_PREVIEW_LONG_EDGE = 1600
+
+
+def photo_cache_path(external_id: str, size: str) -> Path:
+    key = hashlib.sha256(f"{external_id}|{size}".encode("utf-8")).hexdigest()
+    return PHOTO_CACHE_DIR / f"{key}.jpg"
+
+
+def build_photo_bytes(external_id: str, size: str) -> Optional[bytes]:
+    """Fetch one photo from its source, resized for a thumbnail if asked."""
+    import drive_source
+
+    raw = drive_source.default_client().download(external_id)
+    if size != "preview":
+        return raw  # the original, untouched, for downloads
+    image = decode_image_bgr(raw, max_long_edge=PHOTO_PREVIEW_LONG_EDGE)
+    if image is None:
+        return None
+    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return encoded.tobytes() if ok else None
+
+
+@app.get("/photo")
+def photo() -> Any:
+    """Serve a photo this server has to fetch itself.
+
+    Drive offers no usable image URL -- see src/drive_source.py -- so its
+    photos are served from here and cached on disk.
+
+    Only ids that exist in the index database are answered. Accepting a URL
+    instead would turn this route into something that fetches whatever anyone
+    asks it to.
+    """
+    external_id = (request.args.get("id") or "").strip()
+    size = "preview" if (request.args.get("size") or "preview").strip() != "full" else "full"
+    if not external_id:
+        return ("id is required", 400)
+
+    try:
+        row = gallery_db.photo_by_external_id(gallery_connection(), external_id)
+    except Exception as exc:  # noqa: BLE001
+        return (f"index unavailable: {exc}", 503)
+    if row is None:
+        return ("not found", 404)
+    if row["unavailable_at"]:
+        return ("photo is no longer available at its source", 410)
+
+    cache_file = photo_cache_path(external_id, size)
+    if not cache_file.exists():
+        with _face_crop_lock(cache_file.name):
+            if not cache_file.exists():
+                try:
+                    payload = build_photo_bytes(external_id, size)
+                except Exception:
+                    payload = None
+                if payload is None:
+                    return ("photo unavailable", 502)
+                PHOTO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = cache_file.with_suffix(".part")
+                tmp.write_bytes(payload)
+                tmp.replace(cache_file)
+
+    response = send_file(
+        cache_file,
+        mimetype="image/jpeg",
+        conditional=True,
+        as_attachment=(size == "full"),
+        download_name=str(row["file_name"] or f"{external_id}.jpg"),
+    )
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
 @app.get("/persons")
 def persons_page() -> Any:
     race_map, default_race = load_race_reports_config()
@@ -1085,6 +1062,7 @@ def persons_page() -> Any:
         persons=persons,
         race_label=resolved_race,
         person_count=len(persons),
+        has_bibs=race_has_bibs(resolved_race),
         cover_image_url=resolve_race_cover_image_url(resolved_race),
     )
 
@@ -1114,6 +1092,7 @@ def input_page() -> Any:
             {
                 "label": label,
                 "path": str(path),
+                "has_bibs": race_has_bibs(label),
                 "cover_image_url": resolve_race_cover_image_url(label),
             }
         )
@@ -1124,12 +1103,14 @@ def input_page() -> Any:
         "index.html",
         race_options=race_options,
         default_race=selected_race,
+        has_bibs=race_has_bibs(selected_race),
     )
 
 
 def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Optional[str], int]:
     bib_number = (request.form.get("bib_number") or "").strip()
-    if not bib_number:
+    selected_race_for_bib = (request.form.get("race_label") or "").strip()
+    if not bib_number and race_has_bibs(selected_race_for_bib):
         return None, "bib_number is required", 400
     embedding_threshold_raw = (request.form.get("embedding_threshold") or "").strip()
     if embedding_threshold_raw:
@@ -1181,14 +1162,16 @@ def build_match_payload_from_request() -> tuple[Optional[Dict[str, Any]], Option
     reports_dir, resolved_race = resolve_reports_dir_by_race(selected_race)
     max_results = _cfg_int("WEBSITE_MAX_RESULTS", "max_results", 30)
 
-    result = match_against_reports(
-        reports_dir=reports_dir,
-        bib_number=bib_number,
-        query_face_hashes=query_hashes,
-        query_embeddings=query_embeddings,
-        embedding_threshold=embedding_threshold,
-        max_results=max_results,
-    )
+    try:
+        result = match_in_race(
+            race_label=resolved_race,
+            bib_number=bib_number,
+            query_face_hashes=query_hashes,
+            query_embeddings=query_embeddings,
+            embedding_threshold=embedding_threshold,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, f"Match failed: {exc}", 500
 
     payload: Dict[str, Any] = {
         "bib_number": bib_number,

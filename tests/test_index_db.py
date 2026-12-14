@@ -1,3 +1,4 @@
+import argparse
 import json
 import sys
 import tempfile
@@ -286,3 +287,230 @@ class TestVerifyAndExport(IndexDbTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestIngestPersons(IndexDbTestCase):
+    """The people gallery moves into the database keeping its ids: those ids
+    are already in circulation in bookmarks and shared links."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_report(
+            "race.json",
+            report(images=[
+                image(1, faces=[face(1), face(2)]),
+                image(2, faces=[face(3)]),
+                image(3, faces=[face(4)]),
+            ]),
+        )
+        self.ingest()
+        self.event_id = self.scalar("SELECT event_id FROM event")
+
+    def sidecar(self, persons) -> Path:
+        path = self.reports / "race.persons.json"
+        path.write_text(json.dumps({"persons": persons}), encoding="utf-8")
+        return path
+
+    def person(self, person_id, photos, bib=None, division=None, face_count=0):
+        return {
+            "person_id": person_id,
+            "face_count": face_count or sum(len(p["face_hashes"]) for p in photos),
+            "photo_count": len(photos),
+            "bib": {"number": bib, "confidence": 0.9} if bib else None,
+            "division": division,
+            "photos": photos,
+        }
+
+    def photo(self, index, hashes):
+        return {
+            "image_name": f"IMG_{index}.JPG",
+            "source_url": f"https://lh3.googleusercontent.com/pw/AP1Gcz{index}",
+            "face_hashes": hashes,
+        }
+
+    def test_people_faces_and_their_event_summary_land(self) -> None:
+        path = self.sidecar([
+            self.person("pabc", [self.photo(1, ["hash1"]), self.photo(2, ["hash3"])],
+                        bib="A04", division="MASTER"),
+            self.person("pdef", [self.photo(1, ["hash2"])]),
+        ])
+
+        stats = index_db.ingest_persons(self.conn, path, self.event_id)
+
+        self.assertEqual(stats["persons"], 2)
+        self.assertEqual(stats["faces"], 3)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM person"), 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM person_face"), 3)
+        row = self.conn.execute(
+            "SELECT * FROM person_event WHERE person_id = 'pabc'"
+        ).fetchone()
+        self.assertEqual((row["photo_count"], row["bib"], row["division"]), (2, "A04", "MASTER"))
+
+    def test_the_person_id_from_the_sidecar_is_kept(self) -> None:
+        path = self.sidecar([self.person("p0123456789ab", [self.photo(1, ["hash1"])])])
+        index_db.ingest_persons(self.conn, path, self.event_id)
+        self.assertEqual(self.scalar("SELECT person_id FROM person"), "p0123456789ab")
+
+    def test_importing_twice_changes_nothing(self) -> None:
+        path = self.sidecar([
+            self.person("pabc", [self.photo(1, ["hash1"]), self.photo(2, ["hash3"])], bib="A04")
+        ])
+        index_db.ingest_persons(self.conn, path, self.event_id)
+        index_db.ingest_persons(self.conn, path, self.event_id)
+
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM person"), 1)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM person_face"), 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM person_event"), 1)
+
+    def test_a_re_clustered_gallery_updates_the_summary(self) -> None:
+        first = self.sidecar([self.person("pabc", [self.photo(1, ["hash1"])], bib="A04")])
+        index_db.ingest_persons(self.conn, first, self.event_id)
+        second = self.sidecar([
+            self.person("pabc", [self.photo(1, ["hash1"]), self.photo(2, ["hash3"])], bib="A05")
+        ])
+
+        index_db.ingest_persons(self.conn, second, self.event_id)
+
+        row = self.conn.execute("SELECT * FROM person_event").fetchone()
+        self.assertEqual((row["photo_count"], row["bib"]), (2, "A05"))
+
+    def test_a_face_that_is_not_in_this_event_is_counted_not_crashed(self) -> None:
+        path = self.sidecar([self.person("pabc", [self.photo(1, ["hash1", "nosuchhash"])])])
+        stats = index_db.ingest_persons(self.conn, path, self.event_id)
+        self.assertEqual((stats["faces"], stats["unmatched"]), (1, 1))
+
+    def test_an_older_sidecar_without_face_hashes_says_so(self) -> None:
+        """Sidecars written before the clustering recorded hashes can only say
+        which photos a person is in, which is not enough to link a face."""
+        path = self.sidecar([{
+            "person_id": "pold",
+            "photo_count": 1,
+            "face_count": 1,
+            "photos": [{"image_name": "IMG_1.JPG",
+                        "source_url": "https://lh3.googleusercontent.com/pw/AP1Gcz1"}],
+        }])
+
+        stats = index_db.ingest_persons(self.conn, path, self.event_id)
+
+        self.assertEqual((stats["persons"], stats["faces"], stats["no_hashes"]), (1, 0, 1))
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM person_face"), 0)
+
+    def test_one_face_belongs_to_one_person(self) -> None:
+        path = self.sidecar([
+            self.person("pabc", [self.photo(1, ["hash1"])]),
+            self.person("pdef", [self.photo(1, ["hash1"])]),  # same face claimed twice
+        ])
+
+        index_db.ingest_persons(self.conn, path, self.event_id)
+
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM person_face"), 1)
+
+
+class TestInheritedIds(unittest.TestCase):
+    """Re-clustering must not rename people who are already linked to."""
+
+    def persons(self, *groups):
+        return [
+            {
+                "person_id": pid,
+                "photos": [{"source_url": url} for url in urls],
+            }
+            for pid, urls in groups
+        ]
+
+    def write(self, path, *groups):
+        path.write_text(json.dumps({"persons": self.persons(*groups)}))
+        return path
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_a_cluster_covering_the_same_photos_keeps_its_id(self) -> None:
+        old = self.write(self.root / "old.json", ("person_0001", ["a", "b"]))
+        mapping = index_db.inherited_ids(old, self.persons(("pabc123", ["b", "a"])))
+        self.assertEqual(mapping, {"pabc123": "person_0001"})
+
+    def test_a_cluster_that_changed_gets_no_inherited_id(self) -> None:
+        old = self.write(self.root / "old.json", ("person_0001", ["a", "b"]))
+        mapping = index_db.inherited_ids(old, self.persons(("pabc123", ["a", "b", "c"])))
+        self.assertEqual(mapping, {})
+
+    def test_an_old_id_is_handed_out_only_once(self) -> None:
+        old = self.write(self.root / "old.json", ("person_0001", ["a"]))
+        mapping = index_db.inherited_ids(
+            old, self.persons(("pfirst", ["a"]), ("psecond", ["a"]))
+        )
+        self.assertEqual(list(mapping.values()), ["person_0001"])
+
+    def test_importing_with_inheritance_writes_the_old_id(self) -> None:
+        db_path = self.root / "index.db"
+        conn = index_db.open_db(db_path)
+        self.addCleanup(conn.close)
+        event_id = index_db.upsert_event(conn, "Race Day")
+        old = self.write(self.root / "old.persons.json", ("person_0001", ["https://x/a"]))
+        new = self.root / "new.persons.json"
+        new.write_text(
+            json.dumps(
+                {
+                    "persons": [
+                        {
+                            "person_id": "pnewhash",
+                            "photo_count": 1,
+                            "face_count": 1,
+                            "photos": [{"source_url": "https://x/a"}],
+                        }
+                    ]
+                }
+            )
+        )
+
+        stats = index_db.ingest_persons(conn, new, event_id, inherit_from=old)
+
+        self.assertEqual(stats["inherited"], 1)
+        ids = [r[0] for r in conn.execute("SELECT person_id FROM person")]
+        self.assertEqual(ids, ["person_0001"])
+
+
+class TestSetEvent(unittest.TestCase):
+    """Number reading is a property of the event, not of the installation."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = Path(self.tmp.name) / "index.db"
+        self.conn = index_db.open_db(self.db_path)
+        self.addCleanup(self.conn.close)
+        index_db.upsert_event(self.conn, "Summer Picnic")
+
+    def run_cmd(self, **kwargs):
+        args = argparse.Namespace(
+            event_label=kwargs.pop("event_label", "Summer Picnic"),
+            bib_ocr=kwargs.pop("bib_ocr", None),
+            bib_pattern=kwargs.pop("bib_pattern", None),
+        )
+        return index_db.cmd_set_event(args, self.conn)
+
+    def value(self, column):
+        return self.conn.execute(
+            f"SELECT {column} FROM event WHERE label = 'Summer Picnic'"
+        ).fetchone()[0]
+
+    def test_turning_number_reading_off(self) -> None:
+        self.assertEqual(self.run_cmd(bib_ocr=0), 0)
+        self.assertEqual(self.value("bib_ocr_enabled"), 0)
+
+    def test_setting_and_clearing_a_pattern(self) -> None:
+        self.run_cmd(bib_pattern=r"[A-Z]\d{2}")
+        self.assertEqual(self.value("bib_pattern"), r"[A-Z]\d{2}")
+        self.run_cmd(bib_pattern="")
+        self.assertIsNone(self.value("bib_pattern"))
+
+    def test_an_unknown_event_is_reported_not_created(self) -> None:
+        self.assertEqual(self.run_cmd(event_label="No Such Event", bib_ocr=0), 1)
+        count = self.conn.execute("SELECT COUNT(*) FROM event").fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_asking_for_nothing_changes_nothing(self) -> None:
+        self.assertEqual(self.run_cmd(), 1)

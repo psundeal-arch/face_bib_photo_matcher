@@ -127,3 +127,53 @@ class TestVectorStore(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSearchAbove(unittest.TestCase):
+    """A gallery lookup asks "everyone who could be this person", which is a
+    threshold, not a count."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = VectorStore(Path(self.tmp.name) / "e.f32", dim=4)
+        # Three near a query of [1,0,0,0], one orthogonal, one opposite.
+        self.store.append(np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.9, 0.1, 0.0, 0.0],
+            [0.7, 0.7, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+        ], dtype=np.float32))
+        self.query = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def test_everything_above_the_floor_comes_back_best_first(self) -> None:
+        hits = self.store.search_above(self.query, min_score=0.6)
+
+        self.assertEqual([row for row, _ in hits], [0, 1, 2])
+        scores = [score for _, score in hits]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_a_high_floor_can_return_nothing(self) -> None:
+        self.assertEqual(self.store.search_above(self.query, min_score=1.01), [])
+
+    def test_the_limit_keeps_the_best(self) -> None:
+        hits = self.store.search_above(self.query, min_score=0.0, limit=2)
+        self.assertEqual([row for row, _ in hits], [0, 1])
+
+    def test_a_row_range_restricts_the_search(self) -> None:
+        hits = self.store.search_above(self.query, min_score=0.6, rows=(1, 3))
+        self.assertEqual([row for row, _ in hits], [1, 2])
+
+    def test_an_explicit_row_list_restricts_the_search(self) -> None:
+        hits = self.store.search_above(self.query, min_score=-1.0, rows=[4, 0])
+        self.assertEqual([row for row, _ in hits], [0, 4])
+
+    def test_several_queries_are_averaged_like_search(self) -> None:
+        two = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
+        hits = self.store.search_above(two, min_score=0.9)
+        self.assertEqual([row for row, _ in hits], [2])  # the 45-degree vector
+
+    def test_an_empty_store_answers_empty(self) -> None:
+        empty = VectorStore(Path(self.tmp.name) / "none.f32", dim=4)
+        self.assertEqual(empty.search_above(self.query, min_score=0.0), [])

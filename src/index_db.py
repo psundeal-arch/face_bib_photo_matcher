@@ -86,6 +86,8 @@ LATER_COLUMNS = (
     ("photo", "external_id", "TEXT"),
     ("photo", "unavailable_at", "TEXT"),
     ("album", "unavailable_at", "TEXT"),
+    ("person_event", "bib_support", "INTEGER"),
+    ("person_event", "rep_json", "TEXT"),
 )
 
 
@@ -571,6 +573,207 @@ def recover_orphan_vectors(conn: sqlite3.Connection, store: VectorStore) -> int:
     return store.truncate(committed)
 
 
+def persons_sidecars(path: Path) -> List[Path]:
+    """The persons sidecars at a path, whether it names one or a directory."""
+    if path.is_file():
+        return [path]
+    return sorted(path.glob("*.persons.json"))
+
+
+def inherited_ids(old_sidecar: Path, persons: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Map a re-clustering's person ids back onto the ids already in circulation.
+
+    Person ids used to be derived from the clustering itself -- first by rank,
+    later from the representative face's hash -- so re-running it renames
+    everyone, and every bookmark and shared link stops resolving. Two runs of
+    the same clustering over the same album produce the same groups, though,
+    so a cluster is matched to its predecessor by the set of photos it covers,
+    and keeps that person's id.
+
+    Only an exact match counts. A cluster that gained or lost a photo is a
+    different group, and guessing which old person it continues would hand one
+    visitor's link to someone else.
+    """
+    try:
+        old = json.loads(old_sidecar.read_text(encoding="utf-8")).get("persons") or []
+    except Exception as exc:
+        raise ValueError(f"{old_sidecar}: cannot read ({exc})") from exc
+
+    def photo_set(person: Dict[str, Any]) -> frozenset:
+        return frozenset(
+            str(photo.get("source_url") or "")
+            for photo in person.get("photos") or []
+            if photo.get("source_url")
+        )
+
+    by_photos: Dict[frozenset, str] = {}
+    for person in old:
+        if not isinstance(person, dict):
+            continue
+        key = photo_set(person)
+        person_id = str(person.get("person_id") or "")
+        if key and person_id and key not in by_photos:
+            by_photos[key] = person_id
+
+    mapping: Dict[str, str] = {}
+    taken = set()
+    for person in persons:
+        new_id = str(person.get("person_id") or "")
+        old_id = by_photos.get(photo_set(person))
+        if new_id and old_id and old_id not in taken:
+            mapping[new_id] = old_id
+            taken.add(old_id)
+    return mapping
+
+
+def ingest_persons(
+    conn: sqlite3.Connection,
+    sidecar: Path,
+    event_id: int,
+    inherit_from: Optional[Path] = None,
+) -> Dict[str, int]:
+    """Import a people gallery into the database, ids and all.
+
+    The person ids in these files are already in circulation -- a visitor's
+    bookmark or a shared link carries one -- so they are kept exactly as they
+    are. From here the database owns them: a re-scan or a re-clustering no
+    longer changes a person's id, which it did when the id was derived from
+    whichever face happened to score highest.
+    """
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    persons = payload.get("persons")
+    if not isinstance(persons, list):
+        raise ValueError(f"{sidecar}: no persons array")
+
+    # (photo url, face hash) -> face row, for this event. A hash alone is not
+    # enough: two frames of a burst can round to the same embedding.
+    face_ids: Dict[Tuple[str, str], int] = {}
+    for row in conn.execute(
+        """SELECT p.source_url, f.face_hash, f.face_id
+             FROM face f
+             JOIN photo p ON p.photo_id = f.photo_id
+             JOIN album a ON a.album_id = p.album_id
+            WHERE a.event_id = ?""",
+        (event_id,),
+    ):
+        face_ids[(str(row["source_url"]), str(row["face_hash"]))] = int(row["face_id"])
+
+    renames = inherited_ids(inherit_from, persons) if inherit_from else {}
+
+    stats = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0, "inherited": 0}
+    for person in persons:
+        if not isinstance(person, dict):
+            continue
+        person_id = str(person.get("person_id") or "").strip()
+        if not person_id:
+            continue
+        if person_id in renames:
+            person_id = renames[person_id]
+            stats["inherited"] += 1
+        stats["persons"] += 1
+        conn.execute(
+            "INSERT OR IGNORE INTO person (person_id, created_at) VALUES (?, ?)",
+            (person_id, now_iso()),
+        )
+
+        linked = 0
+        for photo in person.get("photos") or []:
+            if not isinstance(photo, dict):
+                continue
+            url = str(photo.get("source_url") or "").strip()
+            hashes = photo.get("face_hashes")
+            if not hashes:
+                stats["no_hashes"] += 1
+                continue
+            for face_hash in hashes:
+                face_id = face_ids.get((url, str(face_hash)))
+                if face_id is None:
+                    stats["unmatched"] += 1
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO person_face (person_id, face_id, source)
+                       VALUES (?, ?, 'auto')""",
+                    (person_id, face_id),
+                )
+                linked += 1
+        stats["faces"] += linked
+
+        bib = person.get("bib")
+        # A re-clustering without --face-crops produces a representative with
+        # no crop in it. That must not erase the one already stored: for the
+        # older albums it is the only record of where that face was.
+        representative = person.get("representative")
+        rep_json = json.dumps(representative, sort_keys=True) if representative else None
+        if rep_json and not any(
+            k in representative for k in ("face_crop", "face_box", "face_preview_url")
+        ):
+            kept = conn.execute(
+                "SELECT rep_json FROM person_event WHERE person_id = ? AND event_id = ?",
+                (person_id, event_id),
+            ).fetchone()
+            if kept and kept["rep_json"] and any(
+                k in kept["rep_json"] for k in ("face_crop", "face_box", "face_preview_url")
+            ):
+                rep_json = kept["rep_json"]
+        conn.execute(
+            """INSERT INTO person_event (person_id, event_id, photo_count, face_count,
+                                        bib, bib_support, division, rep_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (person_id, event_id) DO UPDATE SET
+                 photo_count = excluded.photo_count,
+                 face_count  = excluded.face_count,
+                 bib         = excluded.bib,
+                 bib_support = excluded.bib_support,
+                 division    = excluded.division,
+                 rep_json    = excluded.rep_json""",
+            (
+                person_id,
+                event_id,
+                int(person.get("photo_count") or 0),
+                int(person.get("face_count") or 0),
+                str(bib.get("number")) if isinstance(bib, dict) and bib.get("number") else None,
+                int(bib.get("support")) if isinstance(bib, dict) and bib.get("support") else None,
+                person.get("division"),
+                rep_json,
+            ),
+        )
+
+    conn.commit()
+    return stats
+
+
+def cmd_ingest_persons(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
+    path = Path(args.path)
+    sidecars = persons_sidecars(path)
+    if not sidecars:
+        print(f"no *.persons.json under {path}")
+        return 1
+    event_id = upsert_event(conn, args.event_label)
+    total = {"persons": 0, "faces": 0, "unmatched": 0, "no_hashes": 0, "inherited": 0}
+    inherit_from = Path(args.inherit_ids) if getattr(args, "inherit_ids", "") else None
+    if inherit_from and len(sidecars) > 1:
+        print("--inherit-ids takes one sidecar at a time")
+        return 1
+    for sidecar in sidecars:
+        stats = ingest_persons(conn, sidecar, event_id, inherit_from=inherit_from)
+        for key in total:
+            total[key] += stats[key]
+        print(f"  {sidecar.name}: {stats['persons']} persons, {stats['faces']} faces linked")
+    if total["no_hashes"]:
+        # Written before the sidecar carried face hashes: re-run
+        # build_person_index to get face-level links.
+        print(f"  {total['no_hashes']} photo entries carry no face hashes")
+    if total["unmatched"]:
+        print(f"  {total['unmatched']} faces not found in this event's photos")
+    if inherit_from:
+        print(
+            f"  {total['inherited']} of {total['persons']} kept the id they already "
+            f"had (links stay valid)"
+        )
+    print(f"{args.event_label!r}: {total['persons']} persons, {total['faces']} faces linked")
+    return 0
+
+
 def ingest_dir(
     conn: sqlite3.Connection,
     store: VectorStore,
@@ -883,6 +1086,42 @@ def iter_album_images(conn: sqlite3.Connection, store: VectorStore, album_id: in
 # --------------------------------------------------------------------------
 
 
+def cmd_set_event(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
+    """Change what an event says about itself.
+
+    Number reading is per event, not global: a picnic album has no bibs in it,
+    and every "number" OCR finds there is a year printed on a T-shirt.
+    """
+    row = conn.execute(
+        "SELECT event_id, bib_ocr_enabled, bib_pattern FROM event WHERE label = ?",
+        (args.event_label,),
+    ).fetchone()
+    if row is None:
+        print(f"no event labelled {args.event_label!r}")
+        return 1
+
+    changes = []
+    if args.bib_ocr is not None:
+        conn.execute(
+            "UPDATE event SET bib_ocr_enabled = ? WHERE event_id = ?",
+            (int(args.bib_ocr), int(row["event_id"])),
+        )
+        changes.append(f"bib_ocr_enabled {row['bib_ocr_enabled']} -> {int(args.bib_ocr)}")
+    if args.bib_pattern is not None:
+        pattern = args.bib_pattern or None
+        conn.execute(
+            "UPDATE event SET bib_pattern = ? WHERE event_id = ?",
+            (pattern, int(row["event_id"])),
+        )
+        changes.append(f"bib_pattern {row['bib_pattern']!r} -> {pattern!r}")
+    if not changes:
+        print("nothing to change; pass --bib-ocr or --bib-pattern")
+        return 1
+    conn.commit()
+    print(f"{args.event_label!r}: " + ", ".join(changes))
+    return 0
+
+
 def cmd_events(conn: sqlite3.Connection, store: VectorStore) -> int:
     rows = conn.execute(
         """SELECT e.event_id, e.label, e.bib_ocr_enabled, e.bib_pattern,
@@ -933,6 +1172,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_export.add_argument("album", help="report key (<dir>/<file>.json) or album id")
     p_export.add_argument("out")
 
+    p_persons = sub.add_parser(
+        "ingest-persons", help="import a people gallery sidecar, keeping its person ids"
+    )
+    p_persons.add_argument("path", help="a *.persons.json file, or a directory of them")
+    p_persons.add_argument("--event-label", required=True, help="which event these people are from")
+    p_event = sub.add_parser("set-event", help="change an event's settings")
+    p_event.add_argument("--event-label", required=True)
+    p_event.add_argument(
+        "--bib-ocr", type=int, choices=(0, 1), default=None,
+        help="whether this event has numbers to read at all",
+    )
+    p_event.add_argument(
+        "--bib-pattern", default=None,
+        help="regex a number must match for this event (empty string clears it)",
+    )
+
+    p_persons.add_argument(
+        "--inherit-ids",
+        default="",
+        help="an earlier sidecar whose person ids to keep where the clusters match",
+    )
+
     sub.add_parser("events", help="list what the database holds")
 
     args = parser.parse_args(argv)
@@ -982,6 +1243,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         written = export_report_to_file(conn, store, args.album, Path(args.out))
         print(f"{args.out}: {written} images")
         return 0
+
+    if args.command == "ingest-persons":
+        return cmd_ingest_persons(args, conn)
+
+    if args.command == "set-event":
+        return cmd_set_event(args, conn)
 
     if args.command == "events":
         return cmd_events(conn, store)

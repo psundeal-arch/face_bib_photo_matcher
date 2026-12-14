@@ -24,6 +24,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+from face_crops import FACE_CROP_THUMB, crop_for_face
 from photo_urls import photo_download_url, photo_preview_url, supports_face_crop
 
 DEFAULT_DET_MIN = 0.6
@@ -67,7 +68,6 @@ DOWNLOAD_SUFFIX = "=d"
 # Detection sample width for locating a face box; bbox is stored as fractions so
 # the resolution used here does not affect the final crop.
 FACE_CROP_SAMPLE_WIDTH = 1600
-FACE_CROP_THUMB = "=w512-h512-p"
 FACE_CROP_MATCH_MIN = 0.35  # min cosine to accept the detected face as this person
 
 
@@ -515,14 +515,20 @@ def build_persons(
                     "source_url": url,
                     "preview_url": _preview_url(url),
                     "download_url": _download_url(url),
+                    # Which face in this photo is this person's. The sidecar used
+                    # to say only that they appear in it, which is not enough to
+                    # link a person to a face row in the database.
+                    "face_hashes": [face.get("face_hash")],
                     "_best_det": face["det_score"],
                 }
             else:
                 entry["_best_det"] = max(entry["_best_det"], face["det_score"])
+                entry["face_hashes"].append(face.get("face_hash"))
 
         photos = sorted(photos_by_url.values(), key=lambda p: str(p["image_name"]))
         for p in photos:
             p.pop("_best_det", None)
+            p["face_hashes"] = sorted(h for h in p["face_hashes"] if h)
 
         persons.append(
             {
@@ -580,18 +586,6 @@ def _download_bytes(url: str, timeout: int = 60) -> bytes:
         return bytes(resp.read())
 
 
-def _fcrop64_hex(left: float, top: float, right: float, bottom: float) -> str:
-    def enc(v: float) -> str:
-        v = min(1.0, max(0.0, v))
-        return format(int(round(v * 0xFFFF)), "04x")
-
-    return "".join(enc(v) for v in (left, top, right, bottom))
-
-
-def _face_crop_url(source_url: str, crop_hex: str) -> str:
-    return f"{source_url}{FACE_CROP_THUMB}-fcrop64=1,{crop_hex}"
-
-
 def _store_face_crop(
     person: Dict[str, Any],
     source_url: str,
@@ -603,24 +597,9 @@ def _store_face_crop(
     h: float,
 ) -> None:
     """Record the face-only thumbnail for a person from a face box in image pixels."""
-    fw, fh = max(1.0, r - l), max(1.0, b - t)
-    if supports_face_crop(source_url):
-        # Google fcrop64: server crops to this rectangle (fractions).
-        crop_hex = _fcrop64_hex(
-            (l - 0.6 * fw) / w,
-            (t - 0.7 * fh) / h,
-            (r + 0.6 * fw) / w,
-            (b + 0.9 * fh) / h,
-        )
-        person["representative"]["face_crop"] = crop_hex
-        person["representative"]["face_preview_url"] = _face_crop_url(source_url, crop_hex)
-    else:
-        # CSS crop: store how to position the fixed-size image in a square tile so
-        # only the face shows (cropping happens in the browser). Display the larger
-        # image so small/far faces stay crisp when zoomed.
-        person["representative"]["face_box"] = _css_face_box(
-            l, t, r, b, w, h, photo_download_url(source_url)
-        )
+    person["representative"].update(
+        crop_for_face(source_url, photo_download_url(source_url), l, t, r, b, w, h)
+    )
 
 
 def compute_face_crops(
@@ -702,34 +681,6 @@ def compute_face_crops(
         except Exception:
             continue
     return resolved, attempted
-
-
-def _css_face_box(
-    l: float, t: float, r: float, b: float, w: int, h: int, src: str
-) -> Dict[str, Any]:
-    """Positioning for a square head-and-shoulders crop rendered with CSS.
-
-    The image is placed absolutely inside a square tile: `width_pct` scales it so
-    the crop square fills the tile width; `left_pct`/`top_pct` shift it (percent of
-    the tile) so the crop square's top-left sits at the tile origin. Values are
-    resolution-independent, so a smaller display image can be used than the one
-    detected on.
-    """
-    fw, fh = max(1.0, r - l), max(1.0, b - t)
-    cx, cy = (l + r) / 2.0, (t + b) / 2.0
-    side = max(fw, fh) * 2.4  # head + shoulders
-    # Keep the square inside the image where it fits.
-    half = side / 2.0
-    if side <= w:
-        cx = min(max(cx, half), w - half)
-    if side <= h:
-        cy = min(max(cy, half), h - half)
-    return {
-        "src": src,
-        "width_pct": round(w / side * 100.0, 3),
-        "left_pct": round(-((cx - half) / side) * 100.0, 3),
-        "top_pct": round(-((cy - half) / side) * 100.0, 3),
-    }
 
 
 def build_person_index(
