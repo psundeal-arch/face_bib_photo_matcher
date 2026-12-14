@@ -1032,3 +1032,107 @@ class TestTheFaceOfAPersonInAPhotograph(unittest.TestCase):
         detail = gallery_db.photo_detail(gallery, self.event_id, self.photo_id)
         self.assertEqual(detail["persons"][0]["pid"], "pone")
         self.assertEqual(detail["persons"][0]["face_url"], "")
+
+
+class TestAPersonsPageFoldsBursts(unittest.TestCase):
+    """The page shows one card per moment, and says so -- but the list it
+    hands the download is still every frame."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.db_path = root / "index.db"
+        self.store = VectorStore(root / "embeddings.f32")
+        self.conn = index_db.open_db(self.db_path)
+        self.addCleanup(self.conn.close)
+        self.event_id, self.album_id = index_db.ensure_scan_album(
+            self.conn, "Gala", "reports/gala.json")
+        self.other_album = index_db.ensure_scan_album(
+            self.conn, "Gala", "reports/gala-two.json")[1]
+
+    def add(self, name, taken_at, sharpness, *, album=None, left=100.0, size=40.0):
+        index_db.write_images(self.conn, self.store, album or self.album_id, [
+            {"source_url": f"https://lh3/pw/{name}", "image_name": name, "status": "ok",
+             "taken_at": taken_at,
+             "faces": [{"face_hash": f"h{name}", "det_score": 0.9, "sharpness": sharpness,
+                        "bbox": [left, 200.0, left + size, 200.0 + size],
+                        "embedding": [0.3] * 512}]}])
+        self.conn.commit()
+
+    def detail(self):
+        self.conn.execute(
+            "INSERT OR IGNORE INTO person (person_id, created_at) VALUES ('p1','x')")
+        self.conn.execute(
+            """INSERT OR REPLACE INTO person_event (person_id, event_id, photo_count, face_count)
+               VALUES ('p1', ?, 9, 9)""", (self.event_id,))
+        for row in self.conn.execute("SELECT face_id FROM face"):
+            self.conn.execute(
+                """INSERT OR IGNORE INTO person_face (person_id, face_id, source)
+                   VALUES ('p1', ?, 'auto')""", (row["face_id"],))
+        self.conn.commit()
+        return gallery_db.person_detail(
+            gallery_db.connect(self.db_path), self.event_id, "p1")
+
+    def test_a_burst_becomes_one_card_and_the_rest_are_marked_extra(self) -> None:
+        for i in range(4):
+            self.add(f"f{i}", f"2026-12-13T20:00:20.{i*110000:06d}+00:00", 50.0 + i)
+        detail = self.detail()
+        self.assertEqual(len(detail["photos"]), 4)
+        self.assertEqual(detail["moment_count"], 1)
+        lead = detail["photos"][0]
+        self.assertEqual(lead["moment_size"], 4)
+        self.assertEqual(lead["image_name"], "f3")  # the sharpest
+        self.assertTrue(all(p.get("extra") for p in detail["photos"][1:]))
+
+    def test_the_list_handed_to_the_download_still_holds_every_frame(self) -> None:
+        """143 cards must still download as 814 photographs."""
+        for i in range(6):
+            self.add(f"f{i}", f"2026-12-13T20:00:20.{i*110000:06d}+00:00", 50.0)
+        detail = self.detail()
+        self.assertEqual(len(detail["photos"]), 6)
+        self.assertEqual(len({p["source_url"] for p in detail["photos"]}), 6)
+
+    def test_another_angle_in_the_same_second_keeps_its_own_card(self) -> None:
+        self.add("near", "2026-12-13T20:00:20.000000+00:00", 50.0, left=100.0)
+        self.add("far", "2026-12-13T20:00:20.400000+00:00", 50.0, left=400.0)
+        detail = self.detail()
+        self.assertEqual(detail["moment_count"], 2)
+        self.assertFalse(any(p.get("extra") for p in detail["photos"]))
+
+    def test_two_albums_never_fold_together(self) -> None:
+        self.add("one", "2026-12-13T20:00:20.000000+00:00", 50.0)
+        self.add("two", "2026-12-13T20:00:20.100000+00:00", 50.0, album=self.other_album)
+        self.assertEqual(self.detail()["moment_count"], 2)
+
+    def test_an_event_with_no_times_is_left_exactly_as_it_was(self) -> None:
+        """RunSignup's 27,043 photographs have no time at all; that page must
+        not change in any way."""
+        for name in ("b_photo", "a_photo", "c_photo"):
+            self.add(name, None, None)
+        detail = self.detail()
+        self.assertEqual([p["image_name"] for p in detail["photos"]],
+                         ["a_photo", "b_photo", "c_photo"])
+        self.assertEqual(detail["moment_count"], 3)
+        self.assertFalse(any(p.get("extra") for p in detail["photos"]))
+        self.assertFalse(any("moment_size" in p for p in detail["photos"]))
+
+    def test_the_sharpest_face_is_chosen_even_with_several_faces_a_photo(self) -> None:
+        """The sharpness and the face box must come from the same face: a
+        box from one row and a sharpness from another would decide the
+        grouping on a face that is not this person's."""
+        index_db.write_images(self.conn, self.store, self.album_id, [
+            {"source_url": "https://lh3/pw/two", "image_name": "two", "status": "ok",
+             "taken_at": "2026-12-13T20:00:20+00:00",
+             "faces": [
+                 {"face_hash": "blurry", "det_score": 0.9, "sharpness": 5.0,
+                  "bbox": [900.0, 10.0, 940.0, 50.0],
+                  "embedding": [0.3] * 512},
+                 {"face_hash": "sharp", "det_score": 0.9, "sharpness": 500.0,
+                  "bbox": [100.0, 200.0, 140.0, 240.0],
+                  "embedding": [0.31] * 512},
+             ]}])
+        self.conn.commit()
+        photo = self.detail()["photos"][0]
+        self.assertEqual(photo["face_sharpness"], 500.0)
+        self.assertEqual(photo["face_left"], 100.0)

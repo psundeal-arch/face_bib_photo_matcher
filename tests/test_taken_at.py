@@ -77,7 +77,7 @@ class TestAPersonsPhotographsInOrder(unittest.TestCase):
             {"source_url": f"https://lh3/pw/{name}", "image_name": name, "status": "ok",
              "taken_at": taken_at,
              "faces": [{"face_hash": f"h{name}", "det_score": 0.9,
-                        "bbox": {"left": 1, "top": 1, "right": 9, "bottom": 9},
+                        "bbox": [1, 1, 9, 9],
                         "embedding": [0.3] * 512}]}])
         self.conn.commit()
 

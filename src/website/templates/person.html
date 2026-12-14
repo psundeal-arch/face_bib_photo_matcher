@@ -23,8 +23,22 @@
       <div class="people-header">
         <a class="people-back" href="persons?race_label={{ race_label | urlencode }}">&#8592; Back to people</a>
         <div class="results-toolbar">
-          <p class="people-count">{{ person.photos|length }} photo{{ '' if person.photos|length == 1 else 's' }} of this person</p>
+          <p class="people-count">
+            {{ person.photos|length }} photo{{ '' if person.photos|length == 1 else 's' }} of this person{% if person.moment_count and person.moment_count < person.photos|length %}
+            &middot; {{ person.moment_count }} moments{% endif %}
+          </p>
           {% if person.photos|length > 0 %}
+          {% if person.moment_count and person.moment_count < person.photos|length %}
+          <p class="results-burst-note">
+            Shots taken within seconds are stacked &mdash; {{ person.photos|length }}
+            photos in {{ person.moment_count }} cards. Picking a card picks every
+            frame in it, and a download gives you all of them.
+          </p>
+          <label class="results-select-all">
+            <input type="checkbox" id="showEveryFrame" />
+            Show every frame
+          </label>
+          {% endif %}
           <label class="results-select-all">
             <input type="checkbox" id="selectAllPhotos" checked />
             Select all
@@ -55,12 +69,20 @@
 
       <section class="thumb-grid">
         {% for item in person.photos %}
-        <article class="thumb-card">
+        {% set folded = item.moment_size and item.moment_size > 1 %}
+        <article class="thumb-card{{ ' thumb-card-extra' if item.extra else '' }}"
+                 data-moment="{{ item.moment }}"{{ ' hidden' | safe if item.extra else '' }}>
           <div class="thumb-link">
             <label class="thumb-select">
-              <input type="checkbox" class="thumb-select-checkbox" data-photo-index="{{ loop.index0 }}" checked />
-              Pick
+              <input type="checkbox" class="thumb-select-checkbox" data-photo-index="{{ loop.index0 }}" data-moment="{{ item.moment }}" checked />
+              {% if folded %}Pick all {{ item.moment_size }}{% else %}Pick{% endif %}
             </label>
+            {% if folded %}
+            <button type="button" class="thumb-burst-badge" data-open-moment="{{ item.moment }}"
+                    title="{{ item.moment_size }} shots within a few seconds -- click to open">
+              +{{ item.moment_size - 1 }}
+            </button>
+            {% endif %}
             <img
               src="{{ item.preview_url }}"
               alt="{{ item.image_name }}"
@@ -171,11 +193,61 @@
           refreshSelectAllState();
         });
 
+        // A burst is one card with the rest of its frames folded behind it.
+        // Ticking that card has to mean the whole burst, or a download would
+        // quietly leave out the frames nobody could see to tick.
+        var pickByMoment = {};
+        pickEls.forEach(function (el) {
+          var moment = el.getAttribute("data-moment");
+          if (moment === null) return;
+          (pickByMoment[moment] = pickByMoment[moment] || []).push(el);
+        });
+
         pickEls.forEach(function (el) {
           el.addEventListener("change", function () {
+            var moment = el.getAttribute("data-moment");
+            var card = el.closest(".thumb-card");
+            var leads = card && !card.classList.contains("thumb-card-extra");
+            if (leads && moment !== null && !allFramesShown()) {
+              pickByMoment[moment].forEach(function (other) {
+                other.checked = el.checked;
+              });
+            }
             refreshSelectAllState();
           });
         });
+
+        var showEveryFrameEl = document.getElementById("showEveryFrame");
+
+        function allFramesShown() {
+          return !!(showEveryFrameEl && showEveryFrameEl.checked);
+        }
+
+        function setMomentOpen(moment, open) {
+          document
+            .querySelectorAll('.thumb-card-extra[data-moment="' + moment + '"]')
+            .forEach(function (card) {
+              card.hidden = !open;
+            });
+        }
+
+        document.querySelectorAll("[data-open-moment]").forEach(function (badge) {
+          badge.addEventListener("click", function () {
+            var moment = badge.getAttribute("data-open-moment");
+            var hidden = document.querySelector(
+              '.thumb-card-extra[data-moment="' + moment + '"]'
+            );
+            setMomentOpen(moment, hidden ? hidden.hidden : true);
+          });
+        });
+
+        if (showEveryFrameEl) {
+          showEveryFrameEl.addEventListener("change", function () {
+            document.querySelectorAll(".thumb-card-extra").forEach(function (card) {
+              card.hidden = !showEveryFrameEl.checked;
+            });
+          });
+        }
 
         refreshSelectAllState();
 

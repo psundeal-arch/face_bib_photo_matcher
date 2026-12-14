@@ -22,6 +22,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+import bursts
+
 _LOCAL = threading.local()
 
 # An album the site may show. A scan writes its photographs as it goes, so a
@@ -898,6 +900,66 @@ def persons_for_event(conn: sqlite3.Connection, event_id: int) -> List[Dict[str,
     return persons
 
 
+def _photographs_of(
+    conn: sqlite3.Connection, person_id: str
+) -> List[Dict[str, Any]]:
+    """Every photograph this person is in, newest first.
+
+    Newest first is what someone looking for themselves wants. Only the album
+    knows when a photograph was taken, so where it was never recorded -- a
+    RunSignup race, anything scanned before the time was kept -- those fall in
+    behind, in the order they have always had, rather than scattering through
+    the page as if they had no date because they were old.
+
+    One row per face, folded here to one per photograph keeping the sharpest:
+    `MAX(f.sharpness)` with a GROUP BY would hand back a sharpness from one
+    row and a face box from another, and the box is what tells a burst from a
+    second photographer's angle.
+    """
+    from photo_urls import photo_download_url, photo_preview_url
+
+    face_columns = {r["name"] for r in conn.execute("PRAGMA table_info(face)")}
+    sharpness = "f.sharpness" if "sharpness" in face_columns else "NULL"
+    best: Dict[int, Dict[str, Any]] = {}
+    for row in conn.execute(
+        f"""SELECT p.photo_id, p.source_url, p.file_name, p.taken_at, p.album_id,
+                   {sharpness} AS face_sharpness,
+                   f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b
+              FROM person_face pf
+              JOIN face f  ON f.face_id = pf.face_id
+              JOIN photo p ON p.photo_id = f.photo_id
+              JOIN album a ON a.album_id = p.album_id
+             WHERE pf.person_id = ? AND a.scan_state IN ('ready', 'scanning')
+               AND p.unavailable_at IS NULL
+             ORDER BY (p.taken_at IS NULL), p.taken_at DESC, p.file_name""",
+        (person_id,),
+    ):
+        photo_id = int(row["photo_id"])
+        held = best.get(photo_id)
+        sharp = row["face_sharpness"]
+        if held is not None and (
+            sharp is None or (held["face_sharpness"] or 0) >= float(sharp)
+        ):
+            continue
+        entry = {
+            "image_name": row["file_name"],
+            "source_url": row["source_url"],
+            "preview_url": photo_preview_url(str(row["source_url"])),
+            "download_url": photo_download_url(str(row["source_url"])),
+            "taken_at": _column(row, "taken_at"),
+            "album_id": row["album_id"],
+            "face_sharpness": float(sharp) if sharp is not None else None,
+            "face_left": row["bbox_l"],
+            "face_top": row["bbox_t"],
+            "face_right": row["bbox_r"],
+            "face_bottom": row["bbox_b"],
+        }
+        # A dict keeps the key where it first landed, so replacing a photo's
+        # entry with a sharper face does not move it out of time order.
+        best[photo_id] = entry
+    return list(best.values())
+
+
 def person_detail(
     conn: sqlite3.Connection, event_id: int, person_id: str
 ) -> Optional[Dict[str, Any]]:
@@ -927,32 +989,23 @@ def person_detail(
         return None
     has_bibs = event_has_bibs(conn, event_id)
 
-    photos = [
-        {
-            "image_name": photo["file_name"],
-            "source_url": photo["source_url"],
-            "preview_url": photo_preview_url(str(photo["source_url"])),
-            "download_url": photo_download_url(str(photo["source_url"])),
-            "taken_at": _column(photo, "taken_at"),
-        }
-        for photo in conn.execute(
-            # Newest first, which is what someone looking for themselves
-            # wants. Only the album knows when a photograph was taken, so
-            # where it was never recorded -- a RunSignup race, anything
-            # scanned before the time was kept -- those fall in behind, in
-            # the order they have always had, rather than scattering through
-            # the page as if they had no date because they were old.
-            """SELECT DISTINCT p.photo_id, p.source_url, p.file_name, p.taken_at
-                 FROM person_face pf
-                 JOIN face f  ON f.face_id = pf.face_id
-                 JOIN photo p ON p.photo_id = f.photo_id
-                 JOIN album a ON a.album_id = p.album_id
-                WHERE pf.person_id = ? AND a.scan_state IN ('ready', 'scanning')
-                  AND p.unavailable_at IS NULL
-                ORDER BY (p.taken_at IS NULL), p.taken_at DESC, p.file_name""",
-            (person_id,),
-        )
-    ]
+    photos = _photographs_of(conn, person_id)
+    moments = bursts.group_into_moments(photos)
+    folded: List[Dict[str, Any]] = []
+    for number, group in enumerate(moments):
+        for place, index in enumerate(group):
+            photo = photos[index]
+            photo["moment"] = number
+            if place == 0:
+                if len(group) > 1:
+                    photo["moment_size"] = len(group)
+            else:
+                # A frame the page keeps but does not show a card for: it is
+                # behind the representative of its moment, still selected and
+                # still in the download.
+                photo["extra"] = True
+            folded.append(photo)
+    photos = folded
 
     candidate = conn.execute(
         """SELECT f.face_id, f.det_score, f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b,
@@ -982,4 +1035,5 @@ def person_detail(
         "division": row["division"] if has_bibs else None,
         "representative": representative,
         "photos": photos,
+        "moment_count": len(moments),
     }
