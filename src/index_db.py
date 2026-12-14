@@ -67,6 +67,12 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     # WAL lets the website keep reading while a scan writes.
     conn.execute("PRAGMA journal_mode = WAL")
+    # Two writers do meet: listing an album's videos, or adding a column the
+    # migration brings, while a scan is committing its next batch. Without a
+    # timeout the loser is told "database is locked" straight away, and the
+    # one that dies is as likely to be the twelve-hour scan as the one-second
+    # import.
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -293,6 +299,61 @@ def _face_embedding(face: Dict[str, Any]) -> Optional[List[float]]:
         if isinstance(value, np.ndarray) and value.size:
             return value.tolist()
     return None
+
+
+def write_videos(
+    conn: sqlite3.Connection, album_id: int, videos: Iterable[Dict[str, Any]]
+) -> Dict[str, int]:
+    """List an album's videos. Idempotent, and it reads none of them.
+
+    A video gets a row so the gallery can show it in its place among the
+    photographs, with its poster and its length. It gets no faces: a face in a
+    moving frame is blurrier than any photograph of the same person, so
+    scanning one would add noise to the clustering and nothing to the search.
+    """
+    known: Dict[str, int] = {
+        str(r["source_url"]): int(r["photo_id"])
+        for r in conn.execute(
+            "SELECT photo_id, source_url FROM photo WHERE album_id = ?", (album_id,)
+        )
+    }
+    stats = {"videos": 0, "videos_new": 0}
+    for index, video in enumerate(videos, start=1):
+        if not isinstance(video, dict):
+            continue
+        source_url = str(video.get("url") or "").strip()
+        if not source_url:
+            continue
+        stats["videos"] += 1
+        duration = video.get("duration_ms")
+        row = (
+            video.get("id") or drive_file_id(source_url) or None,
+            video.get("name"),
+            video.get("width"),
+            video.get("height"),
+            int(duration) if duration else None,
+        )
+        photo_id = known.get(source_url)
+        if photo_id is None:
+            conn.execute(
+                """INSERT INTO photo (album_id, source_url, external_id, file_name,
+                                      width, height, duration_ms, media_index,
+                                      status, kind)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ok', 'video')""",
+                (album_id, source_url, row[0], row[1], row[2], row[3], row[4], index),
+            )
+            stats["videos_new"] += 1
+        else:
+            conn.execute(
+                """UPDATE photo SET kind = 'video', status = 'ok', unavailable_at = NULL,
+                          external_id = COALESCE(?, external_id),
+                          file_name = COALESCE(?, file_name),
+                          width = COALESCE(?, width), height = COALESCE(?, height),
+                          duration_ms = COALESCE(?, duration_ms)
+                    WHERE photo_id = ?""",
+                row + (photo_id,),
+            )
+    return stats
 
 
 def write_images(

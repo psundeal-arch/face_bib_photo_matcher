@@ -70,6 +70,26 @@ def photo_preview_url(source_url: str) -> str:
     return source_url
 
 
+# Drive plays the file itself, in an iframe. The alternative was streaming a
+# gigabyte of video through this server for every viewer, with range requests
+# and a disk cache to build and keep; Drive already does it, for free, from
+# the folder the photographs came from.
+DRIVE_PLAYER = "https://drive.google.com/file/d/{file_id}/preview"
+DRIVE_PAGE = "https://drive.google.com/file/d/{file_id}/view"
+
+
+def video_player_url(source_url: str) -> str:
+    """The embeddable player for a video, or "" if we cannot play it."""
+    file_id = drive_file_id(source_url) if is_google_drive(source_url) else ""
+    return DRIVE_PLAYER.format(file_id=file_id) if file_id else ""
+
+
+def video_page_url(source_url: str) -> str:
+    """Where a visitor goes to download or open a video at its source."""
+    file_id = drive_file_id(source_url) if is_google_drive(source_url) else ""
+    return DRIVE_PAGE.format(file_id=file_id) if file_id else source_url
+
+
 def photo_thumb_url(source_url: str) -> str:
     """A square-ish tile for the event grid.
 

@@ -48,12 +48,19 @@ IMAGE_SUFFIXES = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif",
 }
 
-LIST_FIELDS = (
-    "nextPageToken,"
-    "files(id,name,mimeType,size,md5Checksum,modifiedTime,"
-    "imageMediaMetadata(width,height,time))"
+VIDEO_MIME_PREFIX = "video/"
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".3gp", ".mts", ".m2ts"}
+
+_SHARED_FIELDS = (
+    "id,name,mimeType,size,md5Checksum,modifiedTime,"
+    "imageMediaMetadata(width,height,time),"
+    # A video's poster and length come from Drive itself, so listing a video
+    # costs nothing beyond this: no download, no frame extraction, no ffmpeg.
+    "videoMediaMetadata(width,height,durationMillis),thumbnailLink,hasThumbnail"
 )
-FILE_FIELDS = "id,name,mimeType,size,md5Checksum,modifiedTime,imageMediaMetadata(width,height,time)"
+
+LIST_FIELDS = f"nextPageToken,files({_SHARED_FIELDS})"
+FILE_FIELDS = _SHARED_FIELDS
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
@@ -368,6 +375,71 @@ def is_image(entry: Dict[str, Any]) -> bool:
     return Path(str(entry.get("name") or "")).suffix.lower() in IMAGE_SUFFIXES
 
 
+def is_video(entry: Dict[str, Any]) -> bool:
+    mime = str(entry.get("mimeType") or "")
+    if mime == FOLDER_MIME:
+        return False
+    if mime.startswith(VIDEO_MIME_PREFIX):
+        return True
+    return Path(str(entry.get("name") or "")).suffix.lower() in VIDEO_SUFFIXES
+
+
+def media_kind(entry: Dict[str, Any]) -> str:
+    """'image', 'video', or '' for anything we neither scan nor show."""
+    if is_video(entry):
+        return "video"
+    return "image" if is_image(entry) else ""
+
+
+def video_record(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """One video, as the gallery needs it.
+
+    A video is never scanned: a face in a moving frame is blurrier than any
+    photograph of the same person, so reading one would add noise to the
+    clustering and nothing to the search. It is listed, given its poster and
+    its length, and played from Drive.
+    """
+    meta = entry.get("videoMediaMetadata") or {}
+    duration = meta.get("durationMillis")
+    return {
+        "id": entry.get("id"),
+        "name": entry.get("name"),
+        "mime_type": entry.get("mimeType"),
+        "size": entry.get("size"),
+        "modified_time": entry.get("modifiedTime"),
+        "duration_ms": int(duration) if str(duration or "").isdigit() else None,
+        "width": meta.get("width"),
+        "height": meta.get("height"),
+        "url": file_url(str(entry.get("id"))),
+    }
+
+
+def list_media(
+    client: DriveClient, folder_id: str, recursive: bool = False
+) -> Iterator[Dict[str, Any]]:
+    """Every photograph and video in a folder, in one pass."""
+    pending: List[str] = [folder_id]
+    seen: set = set()
+    while pending:
+        current = pending.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        token = None
+        while True:
+            page = client.list_children(current, page_token=token)
+            for entry in page.get("files", []):
+                if str(entry.get("mimeType") or "") == FOLDER_MIME:
+                    if recursive:
+                        pending.append(str(entry.get("id")))
+                    continue
+                if media_kind(entry):
+                    yield entry
+            token = page.get("nextPageToken")
+            if not token:
+                break
+
+
 def list_images(
     client: DriveClient, folder_id: str, recursive: bool = False
 ) -> Iterator[Dict[str, Any]]:
@@ -402,12 +474,16 @@ def url_list_payload(
     `files` carries the name and id alongside, so the scan can store a real
     file name instead of naming photos after an opaque id.
     """
-    items = list(entries)
+    everything = list(entries)
+    items = [e for e in everything if not is_video(e)]
+    videos = [video_record(e) for e in everything if is_video(e)]
     return {
         "album_title": album_title,
         "album_url": f"https://drive.google.com/drive/folders/{folder_id}",
         "provider": "google_drive",
+        # `urls` is what gets scanned, so videos are deliberately not in it.
         "urls": [file_url(str(e.get("id"))) for e in items],
+        "videos": videos,
         "files": [
             {
                 "id": e.get("id"),
@@ -433,6 +509,32 @@ def fetch_image_bytes(source_url: str, client: Optional[DriveClient] = None) -> 
     if not file_id:
         raise DriveError(f"not a Drive url: {source_url}")
     return (client or default_client()).download(file_id)
+
+
+def poster_bytes(
+    file_id: str, long_edge: int = 800, client: Optional[DriveClient] = None
+) -> bytes:
+    """A video's poster frame, rendered by Drive.
+
+    This is the whole of our video handling on the ingest side: Drive already
+    holds a thumbnail for every video it has, so there is no download of the
+    file itself, no frame extraction and no ffmpeg. The link is signed and
+    expires in about an hour -- which is why the bytes are what we keep, and
+    never the URL.
+    """
+    import requests
+
+    client = client or default_client()
+    meta = client.get_file(file_id)
+    link = str(meta.get("thumbnailLink") or "")
+    if not link:
+        raise DriveUnavailable(f"Drive has no thumbnail for {file_id}")
+    # The link comes sized for a file-list row (=s220); ask for a tile.
+    link = re.sub(r"=s\d+(-[a-z]+)?$", f"=s{int(long_edge)}", link)
+    response = requests.get(link, timeout=60)
+    if response.status_code != 200:
+        raise DriveUnavailable(f"{response.status_code} fetching the poster for {file_id}")
+    return response.content
 
 
 _DEFAULT_CLIENT: Optional[DriveClient] = None
@@ -466,17 +568,23 @@ def set_default_client(client: Optional[DriveClient]) -> None:
 def cmd_list(args: argparse.Namespace) -> int:
     folder_id = folder_id_from(args.folder)
     client = default_client()
-    entries = list(list_images(client, folder_id, recursive=args.recursive))
+    entries = list(list_media(client, folder_id, recursive=args.recursive))
     if not entries:
-        print(f"no images in folder {folder_id}")
+        print(f"nothing to show in folder {folder_id}")
         return 1
     title = args.album_title or f"Drive folder {folder_id}"
     payload = url_list_payload(entries, folder_id, title)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    total = sum(int(e.get("size") or 0) for e in entries)
-    print(f"{len(entries)} images ({total / 1e9:.2f} GB) -> {out}")
+    photo_bytes = sum(int(e.get("size") or 0) for e in entries if not is_video(e))
+    video_bytes = sum(int(e.get("size") or 0) for e in entries if is_video(e))
+    print(f"{len(payload['urls'])} images ({photo_bytes / 1e9:.2f} GB) to scan -> {out}")
+    if payload["videos"]:
+        print(
+            f"{len(payload['videos'])} videos ({video_bytes / 1e9:.2f} GB) listed, not scanned"
+            f" -- import them with src/ingest_videos.py"
+        )
     return 0
 
 

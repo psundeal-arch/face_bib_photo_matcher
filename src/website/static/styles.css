@@ -1413,3 +1413,90 @@ body.is-lightboxed {
   font-size: 14px;
   font-weight: 600;
 }
+
+/* A video tile: the poster, a play mark, and how long it runs. Nothing here
+   loads the video -- it is played at its source when the viewer opens it. */
+
+.media-cell-video {
+  cursor: pointer;
+}
+
+.media-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 42px;
+  height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(8, 11, 16, 0.6);
+  color: #fff;
+  font-size: 17px;
+  padding-left: 3px;
+  pointer-events: none;
+}
+
+.media-cell-video:hover .media-play {
+  background: var(--su-red);
+}
+
+.media-length {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(8, 11, 16, 0.78);
+  color: var(--people-ink);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.lightbox-player {
+  width: min(1100px, 92vw);
+  aspect-ratio: 16 / 9;
+  max-height: 68vh;
+  border: 0;
+  border-radius: 10px;
+  background: #000;
+}
+
+/* Photographs or videos, never both at once. */
+
+.media-switch {
+  display: inline-flex;
+  margin-top: 14px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(16, 20, 28, 0.6);
+  border: 1px solid rgba(244, 246, 248, 0.14);
+}
+
+.media-switch-option {
+  padding: 7px 16px;
+  border-radius: 999px;
+  color: var(--people-muted);
+  font-size: 15px;
+  font-weight: 700;
+  text-decoration: none;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.media-switch-option:hover {
+  color: var(--people-ink);
+}
+
+.media-switch-option.is-on {
+  background: var(--su-red);
+  color: #fff;
+}
+
+.media-switch-count {
+  margin-left: 6px;
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
+}

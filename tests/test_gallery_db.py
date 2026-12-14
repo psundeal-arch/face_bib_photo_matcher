@@ -616,3 +616,124 @@ class TestWhatAPhotographIsCalled(unittest.TestCase):
     def test_a_photo_with_neither_is_still_called_something(self) -> None:
         self.assertEqual(gallery_db.display_label("", None), "Photo")
         self.assertEqual(gallery_db.display_label(None, 0), "Photo")
+
+
+class TestAVideoInTheGallery(GalleryFixture):
+    """A video is listed and played, never scanned.
+
+    A face caught mid-movement is blurrier than any photograph of the same
+    person, so reading one would add noise to the clustering and nothing to
+    the search. What a visitor wants is to see it is there and to play it.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        writable = index_db.open_db(self.db_path)
+        self.stats = index_db.write_videos(
+            writable,
+            self.album_id,
+            [
+                {
+                    "id": "drive-video-1",
+                    "name": "toast.mp4",
+                    "url": "https://drive.google.com/file/d/drive-video-1/view",
+                    "duration_ms": 2740000,
+                    "width": 1920,
+                    "height": 1080,
+                }
+            ],
+        )
+        writable.commit()
+        writable.close()
+        self.conn = gallery_db.connect(self.db_path)
+
+    def video(self):
+        return gallery_db.photos_for_event(self.conn, self.event_id, kind="video")[0]
+
+    def test_the_grid_shows_photographs_until_it_is_asked_for_videos(self) -> None:
+        """A forty-minute video between two snapshots is not a tile anyone
+        wants to scroll past, so the two are separate views."""
+        self.assertEqual(self.stats, {"videos": 1, "videos_new": 1})
+        default = [p["image_name"] for p in gallery_db.photos_for_event(self.conn, self.event_id)]
+        self.assertEqual(default, ["p1.jpg", "p2.jpg", "p3.jpg"])
+        videos = [
+            p["image_name"]
+            for p in gallery_db.photos_for_event(self.conn, self.event_id, kind="video")
+        ]
+        self.assertEqual(videos, ["toast.mp4"])
+        both = [
+            p["image_name"]
+            for p in gallery_db.photos_for_event(self.conn, self.event_id, kind=None)
+        ]
+        self.assertEqual(len(both), 4)
+
+    def test_the_counts_say_how_many_of_each_there_are(self) -> None:
+        counts = gallery_db.event_media_counts(self.conn, self.event_id)
+        self.assertEqual(counts, {"image": 3, "video": 1})
+
+    def test_it_carries_its_length_and_a_player(self) -> None:
+        video = self.video()
+        self.assertEqual(video["duration_ms"], 2740000)
+        self.assertEqual(
+            video["player_url"], "https://drive.google.com/file/d/drive-video-1/preview"
+        )
+
+    def test_its_download_button_goes_to_the_source_not_to_us(self) -> None:
+        """We never serve video bytes, so there is no "original" here."""
+        self.assertEqual(
+            self.video()["download_url"],
+            "https://drive.google.com/file/d/drive-video-1/view",
+        )
+
+    def test_it_has_no_faces_and_is_not_counted_as_a_person(self) -> None:
+        self.assertEqual(self.video()["face_count"], 0)
+
+    def test_listing_it_twice_does_not_duplicate_it(self) -> None:
+        writable = index_db.open_db(self.db_path)
+        again = index_db.write_videos(
+            writable,
+            self.album_id,
+            [
+                {
+                    "id": "drive-video-1",
+                    "name": "toast.mp4",
+                    "url": "https://drive.google.com/file/d/drive-video-1/view",
+                    "duration_ms": 2740000,
+                }
+            ],
+        )
+        writable.commit()
+        writable.close()
+        self.assertEqual(again, {"videos": 1, "videos_new": 0})
+        self.conn = gallery_db.connect(self.db_path)
+        videos = gallery_db.photos_for_event(self.conn, self.event_id, kind="video")
+        self.assertEqual(len(videos), 1)
+
+    def test_a_photograph_is_still_a_photograph(self) -> None:
+        photo = next(
+            p for p in gallery_db.photos_for_event(self.conn, self.event_id)
+            if p["image_name"] == "p1.jpg"
+        )
+        self.assertEqual(photo["kind"], "image")
+        self.assertEqual(photo["player_url"], "")
+
+    def test_the_arrows_do_not_lead_out_of_the_videos(self) -> None:
+        """Paging out of a video into a photograph would contradict the
+        switch the visitor used to get here."""
+        video = self.video()
+        detail = gallery_db.photo_detail(self.conn, self.event_id, video["photo_id"])
+        self.assertIsNone(detail["prev_id"])
+        self.assertIsNone(detail["next_id"])
+        self.assertEqual(detail["position"], 1)
+
+        first_photo = gallery_db.photos_for_event(self.conn, self.event_id)[0]
+        photo_detail = gallery_db.photo_detail(
+            self.conn, self.event_id, first_photo["photo_id"]
+        )
+        self.assertNotEqual(photo_detail["next_id"], video["photo_id"])
+
+
+class TestAVideoIsCalledByItsName(unittest.TestCase):
+    def test_a_video_file_name_survives(self) -> None:
+        self.assertEqual(gallery_db.display_label("speeches.mp4", 3), "speeches.mp4")
+        self.assertEqual(gallery_db.display_label("IMG_0042.MOV", 3), "IMG_0042.MOV")

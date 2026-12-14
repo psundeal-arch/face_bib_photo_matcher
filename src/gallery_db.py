@@ -62,6 +62,9 @@ def connect(db_path: Path) -> sqlite3.Connection:
     if conn is None:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        # A reader waits rather than failing a visitor's page when a scan is
+        # holding the write lock.
+        conn.execute("PRAGMA busy_timeout = 5000")
         cache[key] = conn
     return conn
 
@@ -449,15 +452,18 @@ SELECT p.photo_id, p.source_url, p.file_name, p.width, p.height,
   JOIN album a ON a.album_id = p.album_id
  WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning') AND p.unavailable_at IS NULL
    AND p.photo_id > ?
+   AND (? IS NULL OR p.kind = ?)
  ORDER BY p.photo_id
  LIMIT ?
 """
 
 # The same, for a database the migration has not reached yet: a read-only
-# site keeps serving rather than failing the page over a missing column.
+# site keeps serving rather than failing the page over a missing column. Such
+# a database holds no videos either, so asking it for the photographs is the
+# same as asking it for everything.
 _EVENT_PHOTOS_SQL_NO_KIND = _EVENT_PHOTOS_SQL.replace(
     "p.kind, p.duration_ms,", "NULL AS kind, NULL AS duration_ms,"
-)
+).replace("AND (? IS NULL OR p.kind = ?)", "AND (? IS NULL OR ? = 'image')")
 
 
 _ONE_PHOTO_SQL = """
@@ -486,8 +492,27 @@ def albums_being_scanned(conn: sqlite3.Connection, event_id: int) -> int:
     )
 
 
+def event_media_counts(conn: sqlite3.Connection, event_id: int) -> Dict[str, int]:
+    """How many photographs and how many videos this event can show."""
+    counts = {"image": 0, "video": 0}
+    try:
+        rows = conn.execute(
+            """SELECT p.kind AS kind, COUNT(*) AS n FROM photo p
+                 JOIN album a ON a.album_id = p.album_id
+                WHERE a.event_id = ? AND a.scan_state IN ('ready', 'scanning')
+                  AND p.unavailable_at IS NULL
+                GROUP BY p.kind""",
+            (event_id,),
+        )
+        for row in rows:
+            counts[str(row["kind"] or "image")] = int(row["n"])
+    except sqlite3.OperationalError:
+        counts["image"] = event_photo_count(conn, event_id)
+    return counts
+
+
 def event_photo_count(conn: sqlite3.Connection, event_id: int) -> int:
-    """How many photos of this event the site can show."""
+    """How many photos and videos of this event the site can show."""
     return int(
         conn.execute(
             """SELECT COUNT(*) FROM photo p
@@ -499,8 +524,9 @@ def event_photo_count(conn: sqlite3.Connection, event_id: int) -> int:
     )
 
 
-_IMAGE_SUFFIXES = (
+_MEDIA_SUFFIXES = (
     ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".gif", ".bmp",
+    ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".3gp", ".mts", ".m2ts",
 )
 
 
@@ -513,7 +539,7 @@ def display_label(file_name: Any, media_index: Any) -> str:
     and what the alt text says when an image fails to load.
     """
     name = str(file_name or "").rsplit("/", 1)[-1].strip()
-    if name.lower().endswith(_IMAGE_SUFFIXES):
+    if name.lower().endswith(_MEDIA_SUFFIXES):
         return name
     try:
         index = int(media_index)
@@ -524,12 +550,18 @@ def display_label(file_name: Any, media_index: Any) -> str:
 
 def _media_record(row: sqlite3.Row) -> Dict[str, Any]:
     """One tile, with every URL the grid and the viewer need."""
-    from photo_urls import photo_download_url, photo_preview_url, photo_thumb_url
+    from photo_urls import (
+        photo_download_url,
+        photo_preview_url,
+        photo_thumb_url,
+        video_page_url,
+        video_player_url,
+    )
 
     source_url = str(row["source_url"] or "")
     kind = str(_column(row, "kind") or "image")
     duration = _column(row, "duration_ms")
-    return {
+    record = {
         "photo_id": int(row["photo_id"]),
         "kind": kind,
         "duration_ms": int(duration) if duration else None,
@@ -544,23 +576,70 @@ def _media_record(row: sqlite3.Row) -> Dict[str, Any]:
         "face_count": int(row["face_count"] or 0),
         "width": row["width"],
         "height": row["height"],
+        "player_url": "",
     }
+    if kind == "video":
+        # Its poster is cached like any other image; the file itself is played
+        # at the source and never passes through us.
+        record["player_url"] = video_player_url(source_url)
+        record["download_url"] = video_page_url(source_url)
+    return record
+
+
+def photo_kind(row: Any) -> str:
+    """'image' or 'video', from a row an older database may not have."""
+    return str(_column(row, "kind") or "image")
 
 
 def photos_for_event(
-    conn: sqlite3.Connection, event_id: int, after: int = 0, limit: int = 120
+    conn: sqlite3.Connection,
+    event_id: int,
+    after: int = 0,
+    limit: int = 120,
+    kind: Optional[str] = "image",
 ) -> List[Dict[str, Any]]:
     """One page of an event's photos, in discovery order.
 
     `after` is the last `photo_id` of the previous page, so paging costs the
     same whether it is the first page or the two-hundredth.
+
+    `kind` is 'image' (the default, and what the gallery shows), 'video', or
+    None for both. Photographs and videos are not mixed into one grid: a
+    forty-minute video sitting between two snapshots is not a tile anyone
+    wants to scroll past, and the two are looked at for different reasons.
     """
     limit = max(1, min(int(limit), 500))
+    args = (event_id, int(after or 0), kind, kind, limit)
     try:
-        rows = conn.execute(_EVENT_PHOTOS_SQL, (event_id, int(after or 0), limit))
+        rows = conn.execute(_EVENT_PHOTOS_SQL, args)
     except sqlite3.OperationalError:
-        rows = conn.execute(_EVENT_PHOTOS_SQL_NO_KIND, (event_id, int(after or 0), limit))
+        rows = conn.execute(_EVENT_PHOTOS_SQL_NO_KIND, args)
     return [_media_record(row) for row in rows]
+
+
+_VISIBLE = """p2.photo_id %s :photo
+   AND a2.event_id = :event AND a2.scan_state IN ('ready', 'scanning')
+   AND p2.unavailable_at IS NULL%s"""
+
+
+def _neighbours_sql(by_kind: bool) -> str:
+    same_kind = " AND p2.kind = :kind" if by_kind else ""
+    where = lambda op: _VISIBLE % (op, same_kind)  # noqa: E731
+    return f"""
+SELECT (SELECT MAX(p2.photo_id) FROM photo p2
+          JOIN album a2 ON a2.album_id = p2.album_id
+         WHERE {where('<')}) AS prev_id,
+       (SELECT MIN(p2.photo_id) FROM photo p2
+          JOIN album a2 ON a2.album_id = p2.album_id
+         WHERE {where('>')}) AS next_id,
+       (SELECT COUNT(*) FROM photo p2
+          JOIN album a2 ON a2.album_id = p2.album_id
+         WHERE {where('<=')}) AS position
+"""
+
+
+_NEIGHBOURS_SQL = _neighbours_sql(by_kind=True)
+_NEIGHBOURS_SQL_NO_KIND = _neighbours_sql(by_kind=False)
 
 
 def photo_detail(
@@ -615,21 +694,17 @@ def photo_detail(
         else []
     )
 
-    neighbours = conn.execute(
-        """SELECT (SELECT MAX(p2.photo_id) FROM photo p2
-                     JOIN album a2 ON a2.album_id = p2.album_id
-                    WHERE a2.event_id = :event AND a2.scan_state IN ('ready', 'scanning')
-                      AND p2.unavailable_at IS NULL AND p2.photo_id < :photo) AS prev_id,
-                  (SELECT MIN(p2.photo_id) FROM photo p2
-                     JOIN album a2 ON a2.album_id = p2.album_id
-                    WHERE a2.event_id = :event AND a2.scan_state IN ('ready', 'scanning')
-                      AND p2.unavailable_at IS NULL AND p2.photo_id > :photo) AS next_id,
-                  (SELECT COUNT(*) FROM photo p2
-                     JOIN album a2 ON a2.album_id = p2.album_id
-                    WHERE a2.event_id = :event AND a2.scan_state IN ('ready', 'scanning')
-                      AND p2.unavailable_at IS NULL AND p2.photo_id <= :photo) AS position""",
-        {"event": event_id, "photo": photo_id},
-    ).fetchone()
+    # The arrows stay inside what the visitor is looking at: paging out of a
+    # video into a photograph would contradict the switch above the grid.
+    try:
+        neighbours = conn.execute(
+            _NEIGHBOURS_SQL,
+            {"event": event_id, "photo": photo_id, "kind": record["kind"]},
+        ).fetchone()
+    except sqlite3.OperationalError:
+        neighbours = conn.execute(
+            _NEIGHBOURS_SQL_NO_KIND, {"event": event_id, "photo": photo_id}
+        ).fetchone()
     record["prev_id"] = neighbours["prev_id"]
     record["next_id"] = neighbours["next_id"]
     record["position"] = int(neighbours["position"] or 0)

@@ -20,7 +20,11 @@
         <p class="people-count">This race is not in the index.</p>
         {% else %}
         <p class="people-count">
+          {% if show == 'videos' %}
+          {{ photo_count }} video{{ '' if photo_count == 1 else 's' }}
+          {% else %}
           {{ photo_count }} photo{{ '' if photo_count == 1 else 's' }}
+          {% endif %}
           {%- if scanning %} so far{% endif %}
         </p>
         {% if scanning %}
@@ -28,6 +32,21 @@
           Still being scanned &mdash; more photographs appear as they are read.
         </p>
         {% endif %}
+        {% endif %}
+
+        {% if video_count %}
+        <nav class="media-switch" aria-label="What to show">
+          <a
+            class="media-switch-option{{ ' is-on' if show != 'videos' }}"
+            href="event?race_label={{ race_label | urlencode }}"
+            {% if show != 'videos' %}aria-current="page"{% endif %}
+          >Photos <span class="media-switch-count">{{ image_count }}</span></a>
+          <a
+            class="media-switch-option{{ ' is-on' if show == 'videos' }}"
+            href="event?race_label={{ race_label | urlencode }}&amp;show=videos"
+            {% if show == 'videos' %}aria-current="page"{% endif %}
+          >Videos <span class="media-switch-count">{{ video_count }}</span></a>
+        </nav>
         {% endif %}
 
         <nav class="event-tools" aria-label="Ways into this race">
@@ -46,6 +65,8 @@
       <p class="people-empty">
         {% if event_missing %}
         Nothing to show until this race has been scanned.
+        {% elif show == 'videos' %}
+        No videos in this race.
         {% else %}
         No photographs in this race yet.
         {% endif %}
@@ -57,17 +78,20 @@
         data-race-label="{{ race_label }}"
         data-total="{{ photo_count }}"
         data-scanning="{{ 1 if scanning else 0 }}"
+        data-show="{{ show }}"
         data-next-after="{{ next_after if next_after is not none else '' }}"
       >
         {% for item in photos %}
         <a
-          class="media-cell"
-          href="event?race_label={{ race_label | urlencode }}&amp;item={{ item.photo_id }}"
+          class="media-cell{% if item.kind == 'video' %} media-cell-video{% endif %}"
+          href="event?race_label={{ race_label | urlencode }}{% if show == 'videos' %}&amp;show=videos{% endif %}&amp;item={{ item.photo_id }}"
           data-id="{{ item.photo_id }}"
-          data-name="{{ item.image_name }}"
+          data-name="{{ item.label }}"
+          data-kind="{{ item.kind }}"
           data-preview="{{ item.preview_url }}"
           data-download="{{ item.download_url }}"
-          aria-label="Open {{ item.label }}"
+          data-player="{{ item.player_url }}"
+          aria-label="{% if item.kind == 'video' %}Play{% else %}Open{% endif %} {{ item.label }}"
         >
           <img
             class="media-thumb"
@@ -76,7 +100,12 @@
             loading="lazy"
             decoding="async"
           />
-          {% if item.face_count %}
+          {% if item.kind == 'video' %}
+          <span class="media-play" aria-hidden="true">&#9654;</span>
+          {% if item.duration_ms %}
+          <span class="media-length">{{ item.duration_ms | duration }}</span>
+          {% endif %}
+          {% elif item.face_count %}
           <span class="media-badge" title="{{ item.face_count }} faces found">
             &#128100; {{ item.face_count }}
           </span>
@@ -104,21 +133,30 @@
           class="lightbox-nav lightbox-prev"
           id="lightboxPrev"
           aria-label="Previous photo"
-          {% if opened and opened.prev_id %}href="event?race_label={{ race_label | urlencode }}&amp;item={{ opened.prev_id }}" data-id="{{ opened.prev_id }}"{% else %}hidden{% endif %}
+          {% if opened and opened.prev_id %}href="event?race_label={{ race_label | urlencode }}{% if show == 'videos' %}&amp;show=videos{% endif %}&amp;item={{ opened.prev_id }}" data-id="{{ opened.prev_id }}"{% else %}hidden{% endif %}
         >&#8249;</a>
         <a
           class="lightbox-nav lightbox-next"
           id="lightboxNext"
           aria-label="Next photo"
-          {% if opened and opened.next_id %}href="event?race_label={{ race_label | urlencode }}&amp;item={{ opened.next_id }}" data-id="{{ opened.next_id }}"{% else %}hidden{% endif %}
+          {% if opened and opened.next_id %}href="event?race_label={{ race_label | urlencode }}{% if show == 'videos' %}&amp;show=videos{% endif %}&amp;item={{ opened.next_id }}" data-id="{{ opened.next_id }}"{% else %}hidden{% endif %}
         >&#8250;</a>
 
         <figure class="lightbox-figure">
           <img
             class="lightbox-image"
             id="lightboxImage"
-            {% if opened %}src="{{ opened.preview_url }}" alt="{{ opened.label }}"{% else %}alt=""{% endif %}
+            {% if opened and opened.kind == 'video' %}hidden{% endif %}
+            {% if opened and opened.kind != 'video' %}src="{{ opened.preview_url }}" alt="{{ opened.label }}"{% else %}alt=""{% endif %}
           />
+          <iframe
+            class="lightbox-player"
+            id="lightboxPlayer"
+            title="Video player"
+            allow="autoplay; fullscreen"
+            allowfullscreen
+            {% if opened and opened.kind == 'video' and opened.player_url %}src="{{ opened.player_url }}"{% else %}hidden{% endif %}
+          ></iframe>
           <figcaption class="lightbox-caption">
             <p class="lightbox-name" id="lightboxName">{{ opened.label if opened else '' }}</p>
             <p class="lightbox-where" id="lightboxWhere">
@@ -162,7 +200,11 @@
               target="_blank"
               rel="noopener noreferrer"
             >
+              {% if opened and opened.kind == 'video' %}
+              &#8599; Open this video at its source
+              {% else %}
               &#8681; Download the original
+              {% endif %}
             </a>
           </figcaption>
         </figure>

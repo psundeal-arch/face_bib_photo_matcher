@@ -389,3 +389,39 @@ class TestCredentialsWin(unittest.TestCase):
         ):
             client = ds.default_client()
         self.assertEqual(client.api_key, "a-key")
+
+
+class TestVideosAreListedButNotScanned(unittest.TestCase):
+    """The url list is what gets scanned, so videos must not be in it."""
+
+    ENTRIES = [
+        {"id": "p1", "name": "a.jpg", "mimeType": "image/jpeg", "size": "100"},
+        {
+            "id": "v1",
+            "name": "party.mp4",
+            "mimeType": "video/mp4",
+            "size": "1027000000",
+            "videoMediaMetadata": {"width": 1920, "height": 1080, "durationMillis": "2740000"},
+        },
+        {"id": "v2", "name": "clip.MOV", "mimeType": "application/octet-stream"},
+    ]
+
+    def test_a_video_is_told_apart_by_type_or_by_name(self) -> None:
+        kinds = [ds.media_kind(e) for e in self.ENTRIES]
+        self.assertEqual(kinds, ["image", "video", "video"])
+
+    def test_the_scan_list_holds_only_photographs(self) -> None:
+        payload = ds.url_list_payload(self.ENTRIES, "folder-1", "A party")
+        self.assertEqual(payload["urls"], [ds.file_url("p1")])
+        self.assertEqual([v["name"] for v in payload["videos"]], ["party.mp4", "clip.MOV"])
+
+    def test_a_video_carries_what_the_gallery_needs(self) -> None:
+        payload = ds.url_list_payload(self.ENTRIES, "folder-1", "A party")
+        video = payload["videos"][0]
+        self.assertEqual(video["duration_ms"], 2740000)
+        self.assertEqual((video["width"], video["height"]), (1920, 1080))
+        self.assertEqual(video["url"], ds.file_url("v1"))
+
+    def test_a_video_with_no_length_is_still_listed(self) -> None:
+        payload = ds.url_list_payload(self.ENTRIES, "folder-1", "A party")
+        self.assertIsNone(payload["videos"][1]["duration_ms"])

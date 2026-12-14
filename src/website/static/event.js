@@ -14,11 +14,13 @@
   if (!grid || !box) return;
 
   var raceLabel = grid.dataset.raceLabel || "";
+  var show = grid.dataset.show === "videos" ? "videos" : "photos";
   var nextAfter = grid.dataset.nextAfter || "";
   var loading = false;
   var exhausted = !nextAfter;
 
   var image = document.getElementById("lightboxImage");
+  var player = document.getElementById("lightboxPlayer");
   var nameEl = document.getElementById("lightboxName");
   var whereEl = document.getElementById("lightboxWhere");
   var peopleEl = document.getElementById("lightboxPeople");
@@ -34,8 +36,14 @@
     return "race_label=" + encodeURIComponent(raceLabel);
   }
 
+  /* The switch above the grid is part of every link and every request: a
+   * shared video link must open among the videos, not among the photographs. */
+  function viewQuery() {
+    return raceQuery() + (show === "videos" ? "&show=videos" : "");
+  }
+
   function itemUrl(id) {
-    return "event?" + raceQuery() + "&item=" + encodeURIComponent(id);
+    return "event?" + viewQuery() + "&item=" + encodeURIComponent(id);
   }
 
   function tileFor(id) {
@@ -44,15 +52,28 @@
 
   /* ---- the grid ------------------------------------------------------ */
 
+  function clock(ms) {
+    var total = Math.floor((ms || 0) / 1000);
+    if (total <= 0) return "";
+    var hours = Math.floor(total / 3600);
+    var minutes = Math.floor((total % 3600) / 60);
+    var seconds = total % 60;
+    var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    return hours ? hours + ":" + pad(minutes) + ":" + pad(seconds) : minutes + ":" + pad(seconds);
+  }
+
   function buildTile(photo) {
+    var isVideo = photo.kind === "video";
     var cell = document.createElement("a");
-    cell.className = "media-cell";
+    cell.className = isVideo ? "media-cell media-cell-video" : "media-cell";
     cell.href = itemUrl(photo.photo_id);
     cell.dataset.id = photo.photo_id;
     cell.dataset.name = photo.label || photo.image_name || "";
+    cell.dataset.kind = photo.kind || "image";
     cell.dataset.preview = photo.preview_url || "";
     cell.dataset.download = photo.download_url || "";
-    cell.setAttribute("aria-label", "Open " + (photo.label || "photo"));
+    cell.dataset.player = photo.player_url || "";
+    cell.setAttribute("aria-label", (isVideo ? "Play " : "Open ") + (photo.label || "photo"));
 
     var img = document.createElement("img");
     img.className = "media-thumb";
@@ -62,7 +83,20 @@
     img.decoding = "async";
     cell.appendChild(img);
 
-    if (photo.face_count) {
+    if (isVideo) {
+      var play = document.createElement("span");
+      play.className = "media-play";
+      play.setAttribute("aria-hidden", "true");
+      play.textContent = "\u25B6";
+      cell.appendChild(play);
+      var length = clock(photo.duration_ms);
+      if (length) {
+        var label = document.createElement("span");
+        label.className = "media-length";
+        label.textContent = length;
+        cell.appendChild(label);
+      }
+    } else if (photo.face_count) {
       var badge = document.createElement("span");
       badge.className = "media-badge";
       badge.title = photo.face_count + " faces found";
@@ -76,7 +110,7 @@
     if (loading || exhausted) return Promise.resolve();
     loading = true;
     if (status) status.textContent = "Loading more photos…";
-    var url = "api/event/photos?" + raceQuery() + "&after=" + encodeURIComponent(nextAfter);
+    var url = "api/event/photos?" + viewQuery() + "&after=" + encodeURIComponent(nextAfter);
     return fetch(url, { headers: { Accept: "application/json" }, cache: "no-store" })
       .then(function (res) {
         if (!res.ok) throw new Error("the index did not answer (" + res.status + ")");
@@ -111,7 +145,7 @@
       if (loading || !exhausted) return; // the scroll is still catching up
       var last = grid.lastElementChild;
       if (!last || !last.dataset.id) return;
-      var url = "api/event/photos?" + raceQuery() + "&after=" + encodeURIComponent(last.dataset.id);
+      var url = "api/event/photos?" + viewQuery() + "&after=" + encodeURIComponent(last.dataset.id);
       fetch(url, { headers: { Accept: "application/json" }, cache: "no-store" })
         .then(function (res) { return res.ok ? res.json() : null; })
         .then(function (data) {
@@ -225,9 +259,32 @@
   function openTile(tile, push) {
     if (!tile) return;
     openId = tile.dataset.id;
+    var isVideo = tile.dataset.kind === "video" && tile.dataset.player;
     if (image) {
-      image.src = tile.dataset.preview || "";
-      image.alt = tile.dataset.name || "";
+      if (isVideo) {
+        image.hidden = true;
+        image.removeAttribute("src");
+      } else {
+        image.hidden = false;
+        image.src = tile.dataset.preview || "";
+        image.alt = tile.dataset.name || "";
+      }
+    }
+    if (player) {
+      // Dropping the src stops a video that is still playing when the viewer
+      // moves on; leaving it would keep the sound going behind the next photo.
+      if (isVideo) {
+        player.hidden = false;
+        player.src = tile.dataset.player;
+      } else {
+        player.hidden = true;
+        player.removeAttribute("src");
+      }
+    }
+    if (downloadEl) {
+      downloadEl.textContent = isVideo
+        ? "\u2197 Open this video at its source"
+        : "\u21E9 Download the original";
     }
     if (nameEl) nameEl.textContent = tile.dataset.name || "";
     if (whereEl) whereEl.textContent = "";
@@ -263,8 +320,12 @@
     openId = null;
     document.body.classList.remove("is-lightboxed");
     if (image) image.removeAttribute("src");
+    if (player) {
+      player.hidden = true;
+      player.removeAttribute("src"); // stops playback
+    }
     if (push && window.history && window.history.pushState) {
-      window.history.pushState({}, "", "event?" + raceQuery());
+      window.history.pushState({}, "", "event?" + viewQuery());
     }
   }
 

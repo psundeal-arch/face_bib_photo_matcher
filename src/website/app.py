@@ -68,6 +68,22 @@ SOURCE_CACHE_MAX = 24
 app = Flask(__name__, template_folder=str(APP_DIR / "templates"), static_folder=str(APP_DIR / "static"))
 
 
+@app.template_filter("duration")
+def duration(value: Any) -> str:
+    """Milliseconds as a clock: 0:14, 3:07, 1:02:33."""
+    try:
+        total = int(value) // 1000
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    hours, rest = divmod(total, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
 @app.template_filter("shortname")
 def shortname(value: Any) -> str:
     """Display-friendly short photo name (does not affect the download URL).
@@ -1031,13 +1047,21 @@ def photo_cache_path(external_id: str, size: str) -> Path:
 PHOTO_SIZES = ("thumb", "preview", "full")
 
 
-def build_photo_bytes(external_id: str, size: str) -> Optional[bytes]:
+def build_photo_bytes(external_id: str, size: str, kind: str = "image") -> Optional[bytes]:
     """One photo at one of our sizes, from the cheapest source we have.
 
     A grid tile is cut from the preview already on our disk, so a screen of a
     hundred tiles costs no downloads at all in a scanned album. Only a size we
     hold nothing for reaches the source.
     """
+    if kind == "video":
+        # Drive renders a poster for every video it holds. Downloading the
+        # video to make one would be a gigabyte for a 26 KB tile.
+        import drive_source
+
+        image = decode_image_bgr(drive_source.poster_bytes(external_id, long_edge=800))
+        return photo_cache.encode(image, size) if image is not None else None
+
     if size == "thumb":
         preview_file = photo_cache.path_for(external_id, "preview")
         if preview_file.is_file():
@@ -1091,12 +1115,18 @@ def photo() -> Any:
     if row["unavailable_at"]:
         return ("photo is no longer available at its source", 410)
 
+    kind = gallery_db.photo_kind(row)
+    if kind == "video" and size == "full":
+        # There is no "original" of a video here: the file is played at its
+        # source. The poster is what this route has to offer.
+        size = "preview"
+
     cache_file = photo_cache_path(external_id, size)
     if not cache_file.exists():
         with _face_crop_lock(cache_file.name):
             if not cache_file.exists():
                 try:
-                    payload = build_photo_bytes(external_id, size)
+                    payload = build_photo_bytes(external_id, size, kind)
                 except Exception:
                     payload = None
                 if payload is None and size in ("full", "thumb"):
@@ -1121,6 +1151,7 @@ def photo() -> Any:
         as_attachment=(size == "full"),
         download_name=str(row["file_name"] or f"{external_id}.jpg"),
     )
+
     response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     return response
 
@@ -1163,13 +1194,25 @@ def person_page() -> Any:
 EVENT_PAGE_SIZE = 120
 
 
-def event_media(race_label: Optional[str], after: int, limit: int) -> tuple[List[Dict[str, Any]], str, Optional[Any]]:
+# The grid shows one kind at a time, photographs by default. A forty-minute
+# video between two snapshots is not a tile anyone wants to scroll past, and
+# the two are looked at for different reasons.
+SHOW_KINDS = {"photos": "image", "videos": "video"}
+
+
+def media_kind_for(show: str) -> str:
+    return SHOW_KINDS.get((show or "").strip().lower(), "image")
+
+
+def event_media(
+    race_label: Optional[str], after: int, limit: int, kind: str = "image"
+) -> tuple[List[Dict[str, Any]], str, Optional[Any]]:
     """One page of an event's photos, with the event row that produced it."""
     event, resolved = event_for_race(race_label)
     if event is None:
         return [], resolved, None
     photos = gallery_db.photos_for_event(
-        gallery_connection(), int(event["event_id"]), after=after, limit=limit
+        gallery_connection(), int(event["event_id"]), after=after, limit=limit, kind=kind
     )
     return photos, resolved, event
 
@@ -1184,24 +1227,36 @@ def event_page() -> Any:
     links on it.
     """
     selected_race = (request.args.get("race_label") or "").strip()
-    try:
-        photos, resolved_race, event = event_media(selected_race, 0, EVENT_PAGE_SIZE)
-    except Exception as exc:  # noqa: BLE001
-        return (f"index unavailable: {exc}", 503)
+    show = (request.args.get("show") or "photos").strip().lower()
+    if show not in SHOW_KINDS:
+        show = "photos"
 
     opened = None
     item = (request.args.get("item") or "").strip()
-    if event is not None and item.isdigit():
-        opened = gallery_db.photo_detail(
-            gallery_connection(), int(event["event_id"]), int(item)
+    try:
+        event, resolved_race = event_for_race(selected_race)
+        if event is not None and item.isdigit():
+            opened = gallery_db.photo_detail(
+                gallery_connection(), int(event["event_id"]), int(item)
+            )
+            # A link to a video belongs with the videos, whatever the switch
+            # said when it was shared.
+            if opened and opened["kind"] == "video":
+                show = "videos"
+        photos, resolved_race, event = event_media(
+            selected_race, 0, EVENT_PAGE_SIZE, media_kind_for(show)
         )
+    except Exception as exc:  # noqa: BLE001
+        return (f"index unavailable: {exc}", 503)
 
-    photo_count = person_count = scanning = 0
+    counts = {"image": 0, "video": 0}
+    person_count = scanning = 0
     if event is not None:
         conn = gallery_connection()
-        photo_count = gallery_db.event_photo_count(conn, int(event["event_id"]))
+        counts = gallery_db.event_media_counts(conn, int(event["event_id"]))
         person_count = gallery_db.person_count(conn, int(event["event_id"]))
         scanning = gallery_db.albums_being_scanned(conn, int(event["event_id"]))
+    photo_count = counts["image"] if show == "photos" else counts["video"]
 
     return render_template(
         "event.html",
@@ -1215,6 +1270,9 @@ def event_page() -> Any:
         opened=opened,
         event_missing=event is None,
         scanning=scanning,
+        show=show,
+        image_count=counts["image"],
+        video_count=counts["video"],
     )
 
 
@@ -1223,9 +1281,10 @@ def event_photos_api() -> Any:
     """The next page of tiles, for the scroll."""
     selected_race = (request.args.get("race_label") or "").strip()
     after = (request.args.get("after") or "0").strip()
+    kind = media_kind_for(request.args.get("show") or "photos")
     try:
         photos, _, event = event_media(
-            selected_race, int(after) if after.isdigit() else 0, EVENT_PAGE_SIZE
+            selected_race, int(after) if after.isdigit() else 0, EVENT_PAGE_SIZE, kind
         )
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"index unavailable: {exc}"}), 503

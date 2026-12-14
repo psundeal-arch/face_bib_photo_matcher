@@ -279,11 +279,71 @@ class TestTheEventGalleryPage(unittest.TestCase):
         try:
             body = site.app.test_client().get("/event?race_label=Gala").get_data(as_text=True)
             self.assertIn("Still being scanned", body)
-            self.assertIn("2 photos so far", body)
+            # The template lays the count out over several lines; a browser
+            # collapses that, so the test reads it the way a visitor does.
+            self.assertIn("2 photos so far", " ".join(body.split()))
             self.assertEqual(body.count('class="media-cell"'), 2)
         finally:
             conn = sqlite3.connect(self.db_path)
             conn.execute("UPDATE album SET scan_state = 'ready'")
+            conn.commit()
+            conn.close()
+
+    def test_a_video_is_shown_with_its_length_and_played_at_its_source(self) -> None:
+        """We never serve video bytes: the tile is a poster, the viewer an
+        iframe onto the file where it already lives."""
+        import index_db
+
+        conn = index_db.open_db(self.db_path)
+        album_id = int(conn.execute("SELECT MIN(album_id) FROM album").fetchone()[0])
+        index_db.write_videos(
+            conn,
+            album_id,
+            [
+                {
+                    "id": "1oasknRkTJq4GW_aXLk5gawhV0fATMeWl",
+                    "name": "speeches.mp4",
+                    "url": "https://drive.google.com/file/d/1oasknRkTJq4GW_aXLk5gawhV0fATMeWl/view",
+                    "duration_ms": 3725000,
+                }
+            ],
+        )
+        conn.commit()
+        video_id = int(
+            conn.execute("SELECT photo_id FROM photo WHERE kind = 'video'").fetchone()[0]
+        )
+        conn.close()
+        try:
+            client = site.app.test_client()
+
+            # By default the grid is photographs only, with a switch saying
+            # how many videos there are.
+            photos = client.get("/event?race_label=Gala").get_data(as_text=True)
+            self.assertNotIn("media-cell-video", photos)
+            self.assertIn('href="event?race_label=Gala&amp;show=videos"', photos)
+            self.assertIn("Videos <span class=\"media-switch-count\">1</span>", photos)
+
+            grid = client.get("/event?race_label=Gala&show=videos").get_data(as_text=True)
+            self.assertIn("media-cell-video", grid)
+            self.assertIn("1:02:05", grid)  # 3,725 seconds, as a clock
+            self.assertEqual(grid.count('class="media-cell'), 1)  # no photographs here
+
+            # A shared link to a video opens among the videos, whatever the
+            # switch said when it was shared.
+            viewer = client.get(
+                f"/event?race_label=Gala&item={video_id}"
+            ).get_data(as_text=True)
+            self.assertIn('data-show="videos"', viewer)
+            self.assertIn(
+                'src="https://drive.google.com/file/d/1oasknRkTJq4GW_aXLk5gawhV0fATMeWl/preview"',
+                viewer,
+            )
+            self.assertIn("speeches.mp4", viewer)
+            self.assertIn("Open this video at its source", viewer)
+            self.assertNotIn("Download the original", viewer)
+        finally:
+            conn = index_db.open_db(self.db_path)
+            conn.execute("DELETE FROM photo WHERE kind = 'video'")
             conn.commit()
             conn.close()
 
