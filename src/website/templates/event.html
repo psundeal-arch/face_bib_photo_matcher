@@ -42,12 +42,12 @@
             class="media-switch-option{{ ' is-on' if show != 'videos' }}"
             href="event?race_label={{ race_label | urlencode }}"
             {% if show != 'videos' %}aria-current="page"{% endif %}
-          >Photos <span class="media-switch-count">{{ image_count }}</span></a>
+          >Photos <span class="media-switch-count">{{ "{:,}".format(image_count) }}</span></a>
           <a
             class="media-switch-option{{ ' is-on' if show == 'videos' }}"
             href="event?race_label={{ race_label | urlencode }}&amp;show=videos"
             {% if show == 'videos' %}aria-current="page"{% endif %}
-          >Videos <span class="media-switch-count">{{ video_count }}</span></a>
+          >Videos <span class="media-switch-count">{{ "{:,}".format(video_count) }}</span></a>
         </nav>
         {% endif %}
 

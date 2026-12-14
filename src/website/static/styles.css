@@ -1162,9 +1162,15 @@ pre {
   border-color: transparent;
 }
 
+/* Tiles big enough to recognise a face in without opening them. At 104px a
+ * wide screen fitted ten columns and the grid read as texture rather than as
+ * photographs; the point of the page is to spot yourself while scrolling.
+ *
+ * Smallest first: the rules below widen it, and the widest matching rule is
+ * the one a desktop gets. */
 .media-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
   gap: 6px;
 }
 
@@ -1378,10 +1384,19 @@ body.is-lightboxed {
   background: var(--su-red);
 }
 
-@media (min-width: 768px) {
+@media (min-width: 620px) {
   .media-grid {
     grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
     gap: 8px;
+  }
+}
+
+/* On a desktop, six columns of about 180px across the 1,140px column -- the
+ * size the photographs are actually looked at in. */
+@media (min-width: 1000px) {
+  .media-grid {
+    grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+    gap: 10px;
   }
 }
 
