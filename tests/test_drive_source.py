@@ -276,3 +276,92 @@ class TestCommandsUseTheConfiguredClient(unittest.TestCase):
             text,
             "a client built without the API key will be refused by Drive",
         )
+
+
+class TestThrottleIsNotAMissingFile(unittest.TestCase):
+    """Google says "slow down" with a 403, the same code as "you may not".
+
+    Reading the first as the second marked 177 live photographs unavailable in
+    one Drive scan, and the site answers 410 for those forever after.
+    """
+
+    class Response:
+        def __init__(self, status, content_type="application/json", payload=None, text=""):
+            self.status_code = status
+            self.headers = {"content-type": content_type}
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            if self._payload is None:
+                raise ValueError("not json")
+            return self._payload
+
+    def test_the_html_abuse_page_is_a_throttle(self):
+        response = self.Response(403, "text/html; charset=UTF-8", text="<html><title>Sorry...")
+        self.assertTrue(ds._is_throttle(response))
+
+    def test_a_rate_limit_reason_is_a_throttle(self):
+        for reason in ("userRateLimitExceeded", "dailyLimitExceeded", "downloadQuotaExceeded"):
+            response = self.Response(403, payload={"error": {"errors": [{"reason": reason}]}})
+            self.assertTrue(ds._is_throttle(response), reason)
+
+    def test_a_permission_error_is_not_a_throttle(self):
+        response = self.Response(
+            403,
+            payload={
+                "error": {
+                    "errors": [{"reason": "insufficientFilePermissions"}],
+                    "message": "The user does not have sufficient permissions for this file.",
+                }
+            },
+        )
+        self.assertFalse(ds._is_throttle(response))
+
+    def test_a_throttled_download_retries_and_then_raises_throttled(self):
+        calls = []
+
+        class Session:
+            def request(self, method, url, **kwargs):
+                calls.append(url)
+                return TestThrottleIsNotAMissingFile.Response(
+                    403, "text/html", text="<html>Sorry..."
+                )
+
+        client = ds.DriveClient(
+            None, session=Session(), max_retries=3, api_key="k"
+        )
+        with patch.object(ds.time, "sleep"):
+            with self.assertRaises(ds.DriveThrottled):
+                client.download("some-file-id")
+        self.assertEqual(len(calls), 3, "every try should have been made")
+
+    def test_a_real_permission_failure_still_says_the_file_is_gone(self):
+        class Session:
+            def request(self, method, url, **kwargs):
+                return TestThrottleIsNotAMissingFile.Response(
+                    403,
+                    payload={"error": {"errors": [{"reason": "insufficientFilePermissions"}]}},
+                )
+
+        client = ds.DriveClient(None, session=Session(), api_key="k")
+        with self.assertRaises(ds.DriveUnavailable):
+            client.download("some-file-id")
+
+    def test_the_scan_does_not_record_a_throttled_photo_as_gone(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        import scan_url_list
+
+        self.assertFalse(scan_url_list._is_gone(ds.DriveThrottled("slow down")))
+        self.assertTrue(scan_url_list._is_gone(ds.DriveUnavailable("gone")))
+
+    def test_the_scan_gives_up_when_refusals_keep_coming(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        import scan_url_list
+
+        throttled = {"status": "error", "error": "Drive is throttling us after 5 tries"}
+        self.assertTrue(scan_url_list._is_throttled_result(throttled))
+        self.assertFalse(
+            scan_url_list._is_throttled_result({"status": "unavailable", "error": "404"})
+        )
+        self.assertFalse(scan_url_list._is_throttled_result({"status": "ok"}))

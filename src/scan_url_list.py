@@ -29,6 +29,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import index_db  # noqa: E402
 from image_io import DEFAULT_MAX_LONG_EDGE, decode_image_bgr  # noqa: E402
+import photo_cache  # noqa: E402
 from photo_urls import (  # noqa: E402
     drive_file_id,
     is_google_drive,
@@ -80,6 +81,11 @@ def _scan_one(
         # else is already at scanning size, so this only bites where it must.
         bgr = decode_image_bgr(data, max_long_edge=DEFAULT_MAX_LONG_EDGE)
         res = process_image_bgr(bgr, _face_app(provider), enable_bib_ocr, name=url)
+        # Keep our own preview now, rather than making the site ask the source
+        # for a 14 MB original once per card.
+        file_id = drive_file_id(url)
+        if file_id:
+            photo_cache.store_preview(file_id, bgr)
     except Exception as exc:  # noqa: BLE001
         # A file that was deleted or unshared is this photo's problem, not the
         # album's: record it and carry on, so one pulled file cannot end a scan.
@@ -92,8 +98,22 @@ def _scan_one(
     return res
 
 
+# How many refusals in a row mean the source has cut us off rather than this
+# one file being awkward.
+THROTTLE_GIVE_UP = 10
+
+
+def _is_throttled_result(res: Dict[str, Any]) -> bool:
+    return res.get("status") == "error" and "throttl" in str(res.get("error", "")).lower()
+
+
 def _is_gone(exc: BaseException) -> bool:
     name = type(exc).__name__
+    if name == "DriveThrottled":
+        # Being told to slow down says nothing about the file. Marking it
+        # gone hides a photograph that is still there, and the site then
+        # answers 410 for it forever.
+        return False
     if name == "DriveUnavailable":
         return True
     code = getattr(exc, "code", None)
@@ -213,8 +233,20 @@ def scan(
                 ): i
                 for i, u in todo
             }
+            refused = 0
             for fut in as_completed(futs):
                 res = fut.result()
+                if _is_throttled_result(res):
+                    refused += 1
+                    if refused >= THROTTLE_GIVE_UP:
+                        raise RuntimeError(
+                            f"the source refused {refused} downloads in a row; "
+                            "stopping so the rest of the album is not recorded "
+                            "as failed. Wait and re-run -- progress is in the "
+                            "database."
+                        )
+                else:
+                    refused = 0
                 batch.append(res)
                 done += 1
                 if len(batch) >= checkpoint_batch:

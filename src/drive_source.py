@@ -63,10 +63,21 @@ class DriveError(RuntimeError):
 
 
 class DriveUnavailable(DriveError):
-    """This file is gone, or no longer shared with us (404 / 403).
+    """This file is gone, or no longer shared with us.
 
     Scanning records it against the photo rather than failing the album: a
     shared album being pulled is exactly how the 8hr Relay gallery broke.
+    """
+
+
+class DriveThrottled(DriveError):
+    """Drive is refusing us for now, and the file is fine.
+
+    Downloading a thousand originals in a few minutes earns Google's abuse
+    page: an HTML "Sorry..." body under a 403, not a JSON error. It used to
+    be read as "this file is gone", which marked 177 live photographs
+    unavailable in one scan -- and the site answers 410 for those forever
+    after, without ever retrying. A throttle must stay retryable.
     """
 
 
@@ -227,6 +238,11 @@ class DriveClient:
             headers.update(self._auth_header())
             response = self._session.request(method, url, headers=headers, **kwargs)
             status = int(getattr(response, "status_code", 0))
+            if status == 403 and _is_throttle(response):
+                last_error = "403 (throttled)"
+                time.sleep(delay)
+                delay = min(delay * 2, 30.0)
+                continue
             if status in (403, 404) and _is_file_scope(url):
                 raise DriveUnavailable(f"{status} for {url}")
             if status == 429 or 500 <= status < 600:
@@ -237,6 +253,10 @@ class DriveClient:
             if status >= 400:
                 raise DriveError(f"Drive {status}: {_short_body(response)}")
             return response
+        if "throttled" in last_error:
+            raise DriveThrottled(
+                f"Drive is throttling us after {self.max_retries} tries: {url}"
+            )
         raise DriveError(f"Drive kept failing ({last_error}) after {self.max_retries} tries: {url}")
 
     def _auth_header(self) -> Dict[str, str]:
@@ -286,6 +306,48 @@ class DriveClient:
 
 def _is_file_scope(url: str) -> bool:
     return "/files/" in url and not url.endswith("/files")
+
+
+# Google says "slow down" in two dialects: a JSON error with one of these
+# reasons, or -- for the network-level abuse guard -- an HTML page.
+THROTTLE_REASONS = frozenset(
+    {
+        "ratelimitexceeded",
+        "userratelimitexceeded",
+        "dailylimitexceeded",
+        "quotaexceeded",
+        "sharingratelimitexceeded",
+        "downloadquotaexceeded",
+    }
+)
+
+
+def _is_throttle(response: Any) -> bool:
+    """Is this 403 about pace rather than permission?"""
+    content_type = ""
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        try:
+            content_type = str(headers.get("content-type", "") or "")
+        except Exception:
+            content_type = ""
+    if "html" in content_type.lower():
+        return True
+
+    try:
+        payload = response.json()
+    except Exception:
+        text = (getattr(response, "text", "") or "").lstrip().lower()
+        return text.startswith("<html") or text.startswith("<!doctype html")
+
+    error = (payload or {}).get("error") or {}
+    reasons = {
+        str(item.get("reason", "")).lower() for item in (error.get("errors") or [])
+    }
+    if reasons & THROTTLE_REASONS:
+        return True
+    message = str(error.get("message", "")).lower()
+    return "rate limit" in message or "quota" in message
 
 
 def _short_body(response: Any) -> str:
