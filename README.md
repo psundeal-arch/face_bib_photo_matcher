@@ -211,6 +211,33 @@ Each JSON contains:
 - `images`: per-image face and bib OCR results
   - each face now includes `embedding` (InsightFace vector) so cross-photo person matching can run from report JSON alone
 
+## Backups
+
+The site reads `index.db` and `embeddings.f32` and nothing else. The scan
+reports can rebuild the photos and the faces, but not the person ids people
+have bookmarked, and not the manual corrections.
+
+```bash
+./backup_index.sh                 # snapshot under backups/, keeps 7
+./backup_index.sh /mnt/elsewhere  # and a copy off this disk
+```
+
+`sqlite3`'s own `.backup` is used instead of `cp`, because the database is
+live: a copied file can land mid-transaction, and with WAL the newest data
+may not be in the file at all. The vector file is append-only, so rsync
+sends only the new tail; one copy is kept rather than one per run, since it
+is 336 MB and the old bytes never change.
+
+A snapshot takes under a second here (88 MB database, 171,904 faces) and has
+been restored and served from -- the gallery renders 1,616 people out of it.
+A backup nobody has restored is not a backup.
+
+Daily, on the server:
+
+```
+15 3 * * * cd /home/paulsun/face_bib_photo_matcher && ./backup_index.sh >> backups/backup.log 2>&1
+```
+
 ## Measuring the matching
 
 ```bash

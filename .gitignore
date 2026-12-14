@@ -21,3 +21,6 @@ embeddings.f32
 embeddings.f32.meta.json
 migrate_to_db.sh
 migrate.log
+
+# Snapshots of the index and its vectors (see backup_index.sh).
+backups/
