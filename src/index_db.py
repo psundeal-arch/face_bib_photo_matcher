@@ -1136,9 +1136,10 @@ def cmd_ingest_persons(args: argparse.Namespace, conn: sqlite3.Connection) -> in
     # Merges are judgements about people, not about one clustering's
     # groupings, so they are put back onto whatever this run produced.
     merges = identity_merge.replay(conn)
-    if merges["merged"] or merges["detached"]:
+    if merges["merged"] or merges["kept"] or merges["detached"]:
         print(
-            f"  {merges['merged']} merges by hand put back"
+            f"  {merges['merged']} merges by hand put back, "
+            f"{merges['kept']} still in force and counted again"
             + (f", {merges['detached']} taken apart again" if merges["detached"] else "")
         )
     for lost in merges["lost"]:

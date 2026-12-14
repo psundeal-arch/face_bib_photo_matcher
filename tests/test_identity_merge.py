@@ -301,3 +301,42 @@ class TestACardStoredOnAnEmptyFace(MergeCase):
         self.conn.commit()
         people = gallery_db.persons_for_event(self.gallery(), self.event_id)
         self.assertEqual(people[0]["representative"]["image_name"], "good")
+
+
+class TestImportingOverTheTopOfAMerge(MergeCase):
+    """A sidecar import rewrites person_event from what the clustering
+    found, and the clustering knows only the halves."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for n in range(3):
+            self.photo(f"a{n}", [self.face(f"ha{n}")])
+        for n in range(4):
+            self.photo(f"b{n}", [self.face(f"hb{n}")])
+        self.person("pa", [f"ha{n}" for n in range(3)])
+        self.person("pb", [f"hb{n}" for n in range(4)])
+        identity_merge.record_merge(self.conn, "pa", "pb", NOW, into="pa")
+
+    def counted(self, pid: str) -> int:
+        row = self.conn.execute(
+            "SELECT photo_count FROM person_event WHERE person_id = ?", (pid,)
+        ).fetchone()
+        return int(row["photo_count"])
+
+    def test_the_count_is_the_whole_group_after_a_merge(self) -> None:
+        self.assertEqual(self.counted("pa"), 7)
+
+    def test_a_replay_puts_the_count_back_after_an_import_halves_it(self) -> None:
+        self.conn.execute("UPDATE person_event SET photo_count = 3 WHERE person_id='pa'")
+        self.conn.commit()
+        stats = identity_merge.replay(self.conn)
+        self.assertEqual(stats["merged"], 0)
+        self.assertEqual(stats["kept"], 1)
+        self.assertEqual(self.counted("pa"), 7)
+
+    def test_the_page_and_the_card_agree(self) -> None:
+        self.conn.execute("UPDATE person_event SET photo_count = 3 WHERE person_id='pa'")
+        self.conn.commit()
+        identity_merge.replay(self.conn)
+        card = gallery_db.persons_for_event(self.gallery(), self.event_id)[0]
+        self.assertEqual(card["photo_count"], len(self.detail("pa")["photos"]))

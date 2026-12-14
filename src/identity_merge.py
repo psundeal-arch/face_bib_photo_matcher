@@ -142,6 +142,12 @@ def apply_merge(conn: sqlite3.Connection, survivor: str, absorbed: str) -> bool:
     """Point one person at another. No face moves, so this comes back whole."""
     survivor, absorbed = resolve(conn, survivor), resolve(conn, absorbed)
     if survivor == absorbed:
+        # Already in force, but still worth counting again: importing a
+        # sidecar rewrites person_event from what the clustering found, and
+        # the clustering knows only the halves. Without this the gallery
+        # card goes back to promising 237 photographs of somebody whose
+        # page holds 457.
+        recount(conn, survivor)
         return False
     conn.execute(
         "UPDATE person SET status = 'merged', merged_into = ? WHERE person_id = ?",
@@ -225,7 +231,7 @@ def replay(conn: sqlite3.Connection) -> Dict[str, Any]:
     A side whose faces cannot be found at all is reported rather than passed
     over: the alternative is a judgement quietly going missing.
     """
-    stats = {"merged": 0, "detached": 0, "lost": []}
+    stats: Dict[str, Any] = {"merged": 0, "kept": 0, "detached": 0, "lost": []}
     for row in conn.execute(
         "SELECT ts, action, payload_json FROM identity_edit "
         "WHERE action IN ('merge', 'unmerge') ORDER BY id"
@@ -245,6 +251,8 @@ def replay(conn: sqlite3.Connection) -> Dict[str, Any]:
             survivor, absorbed = found[0], found[1]
             if apply_merge(conn, survivor, absorbed):
                 stats["merged"] += 1
+            else:
+                stats["kept"] += 1
         else:
             who = person_holding(conn, payload.get("anchors") or [])
             if who and detach(conn, who):
