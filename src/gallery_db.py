@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
 import bursts
+import identity_merge
 
 _LOCAL = threading.local()
 
@@ -727,13 +728,18 @@ def photo_detail(
             "face_url": _face_url(_column(r, "rep_json")),
         }
         for r in conn.execute(
-            """SELECT DISTINCT pf.person_id, pe.photo_count, pe.rep_json
+            # Through any merge: a face that belongs to a grouping somebody
+            # folded into another person is that person's face now, and the
+            # chip has to point somewhere that opens.
+            """SELECT DISTINCT COALESCE(p.merged_into, pf.person_id) AS person_id,
+                      pe.photo_count, pe.rep_json
                  FROM person_face pf
                  JOIN face f ON f.face_id = pf.face_id
                  JOIN person p ON p.person_id = pf.person_id
                  LEFT JOIN person_event pe
-                        ON pe.person_id = pf.person_id AND pe.event_id = ?
-                WHERE f.photo_id = ? AND p.status = 'active'
+                        ON pe.person_id = COALESCE(p.merged_into, pf.person_id)
+                       AND pe.event_id = ?
+                WHERE f.photo_id = ? AND p.status IN ('active', 'merged')
                 ORDER BY pe.photo_count DESC""",
             (event_id, photo_id),
         )
@@ -804,14 +810,19 @@ def person_count(conn: sqlite3.Connection, event_id: int) -> int:
 # only those can be cropped to a head and shoulders.
 _REPRESENTATIVE_SQL = """
 WITH ranked AS (
-  SELECT pf.person_id, f.face_id, f.det_score,
+  SELECT COALESCE(pr.merged_into, pf.person_id) AS person_id,
+         f.face_id, f.det_score,
          f.bbox_l, f.bbox_t, f.bbox_r, f.bbox_b,
          p.source_url, p.file_name, p.width, p.height,
          ROW_NUMBER() OVER (
-           PARTITION BY pf.person_id
+           -- By the person they are now, so a merge shows the best face of
+           -- the two halves. Merging always points at a final survivor, so
+           -- one step is the whole chain.
+           PARTITION BY COALESCE(pr.merged_into, pf.person_id)
            ORDER BY (f.bbox_l IS NULL), f.det_score DESC, f.face_id
          ) AS rn
     FROM person_face pf
+    JOIN person pr ON pr.person_id = pf.person_id
     JOIN face f  ON f.face_id = pf.face_id
     JOIN photo p ON p.photo_id = f.photo_id
     JOIN album a ON a.album_id = p.album_id
@@ -948,6 +959,9 @@ def _photographs_of(
 
     sharpness = _sharpness_column(conn)
     best: Dict[int, Dict[str, Any]] = {}
+    # Someone merged by hand brings their photographs with them.
+    group = identity_merge.merged_group(conn, person_id)
+    held = ",".join("?" * len(group))
     for row in conn.execute(
         f"""SELECT p.photo_id, p.source_url, p.file_name, p.taken_at, p.album_id,
                    {sharpness} AS face_sharpness,
@@ -956,10 +970,10 @@ def _photographs_of(
               JOIN face f  ON f.face_id = pf.face_id
               JOIN photo p ON p.photo_id = f.photo_id
               JOIN album a ON a.album_id = p.album_id
-             WHERE pf.person_id = ? AND a.scan_state IN ('ready', 'scanning')
+             WHERE pf.person_id IN ({held}) AND a.scan_state IN ('ready', 'scanning')
                AND p.unavailable_at IS NULL
              ORDER BY (p.taken_at IS NULL), p.taken_at DESC, p.file_name""",
-        (person_id,),
+        group,
     ):
         photo_id = int(row["photo_id"])
         held = best.get(photo_id)
@@ -1003,6 +1017,10 @@ def person_detail(
         person_id = person_id.rsplit("::", 1)[-1]
     if not person_id:
         return None
+    # A link to someone who has since been merged into another person opens
+    # that person's page rather than nothing: the link is already in
+    # circulation, and it still points at a real human being.
+    person_id = identity_merge.resolve(conn, person_id)
 
     # A hidden person is hidden from their own page too: the gallery link is
     # gone, but the link people already have is the one that matters.

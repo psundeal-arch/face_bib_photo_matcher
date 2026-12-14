@@ -38,6 +38,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import identity_merge  # noqa: E402
 from app_config import get_section, load_yaml_config  # noqa: E402
 from photo_urls import drive_file_id, photo_provider, resolve_image_name  # noqa: E402
 from vector_store import VectorStore  # noqa: E402
@@ -97,6 +98,7 @@ LATER_COLUMNS = (
     ("person_event", "bib_support", "INTEGER"),
     ("person_event", "rep_json", "TEXT"),
     ("face", "sharpness", "REAL"),
+    ("person", "merged_into", "TEXT"),
 )
 
 
@@ -652,6 +654,11 @@ def _unhide_a_regrouped_person(conn: sqlite3.Connection, person_id: str) -> int:
     if row is None or str(row["status"] or "active") == "active":
         return 0
     was = str(row["status"])
+    if was == "merged":
+        # A merge is not a judgement about one grouping that a re-clustering
+        # could invalidate: it says two people are one, and it is anchored on
+        # faces rather than on this id. identity_merge.replay puts it back.
+        return 0
     conn.execute(
         "UPDATE person SET status = 'active' WHERE person_id = ?", (person_id,)
     )
@@ -664,6 +671,49 @@ def _unhide_a_regrouped_person(conn: sqlite3.Connection, person_id: str) -> int:
                             "applies to it"}, ensure_ascii=False)),
     )
     return 1
+
+
+def cmd_merge_persons(conn: sqlite3.Connection, args) -> int:
+    """Say that two groupings are one person."""
+    for pid in (args.person_id, args.other):
+        if conn.execute(
+            "SELECT 1 FROM person WHERE person_id = ?", (pid,)
+        ).fetchone() is None:
+            print(f"no person {pid!r} in this index")
+            return 2
+    if args.into and args.into not in (args.person_id, args.other):
+        print(f"--into must be one of the two, not {args.into!r}")
+        return 2
+    out = identity_merge.record_merge(
+        conn, args.person_id, args.other, now_iso(), into=args.into, why=args.why
+    )
+    if not out["applied"]:
+        print(f"{args.person_id} and {args.other} were already one person")
+        return 0
+    counts = conn.execute(
+        """SELECT photo_count, face_count FROM person_event
+            WHERE person_id = ? ORDER BY photo_count DESC LIMIT 1""",
+        (out["survivor"],),
+    ).fetchone()
+    print(
+        f"{out['absorbed']} merged into {out['survivor']}: now "
+        f"{counts['photo_count'] if counts else 0} photos / "
+        f"{counts['face_count'] if counts else 0} faces"
+    )
+    print(f"  {out['absorbed']} still opens -- its link lands on {out['survivor']}")
+    if args.why:
+        print(f"  why: {args.why}")
+    return 0
+
+
+def cmd_unmerge_person(conn: sqlite3.Connection, args) -> int:
+    """Take one person back out of a merge."""
+    out = identity_merge.record_unmerge(conn, args.person_id, now_iso(), why=args.why)
+    if not out["detached"]:
+        print(f"{args.person_id} is not merged into anybody")
+        return 0
+    print(f"{args.person_id} is their own person again (was part of {out['was']})")
+    return 0
 
 
 def cmd_set_person(conn: sqlite3.Connection, args) -> int:
@@ -1082,6 +1132,19 @@ def cmd_ingest_persons(args: argparse.Namespace, conn: sqlite3.Connection) -> in
             f"  {total['unhidden']} people hidden by hand are shown again: this "
             f"clustering gave their ids to different groupings, which the earlier "
             f"judgement was not about"
+        )
+    # Merges are judgements about people, not about one clustering's
+    # groupings, so they are put back onto whatever this run produced.
+    merges = identity_merge.replay(conn)
+    if merges["merged"] or merges["detached"]:
+        print(
+            f"  {merges['merged']} merges by hand put back"
+            + (f", {merges['detached']} taken apart again" if merges["detached"] else "")
+        )
+    for lost in merges["lost"]:
+        print(
+            f"  a merge from {lost['ts']} could not be put back: its faces are "
+            f"not in this clustering any more ({lost['sides']})"
         )
     print(f"{args.event_label!r}: {total['persons']} persons, {total['faces']} faces linked")
     return 0
@@ -1518,6 +1581,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_hide.add_argument("--why", default="", help="recorded with the change")
 
+    p_merge = sub.add_parser(
+        "merge-persons",
+        help="say that two groupings are one person, and keep it through re-clustering",
+    )
+    p_merge.add_argument("person_id")
+    p_merge.add_argument("other")
+    p_merge.add_argument(
+        "--into", default="",
+        help="which of the two keeps its id; the one with more faces by default",
+    )
+    p_merge.add_argument("--why", default="", help="recorded with the change")
+
+    p_unmerge = sub.add_parser(
+        "unmerge-persons", help="take one person back out of a merge"
+    )
+    p_unmerge.add_argument("person_id")
+    p_unmerge.add_argument("--why", default="", help="recorded with the change")
+
     sub.add_parser("events", help="list what the database holds")
 
     args = parser.parse_args(argv)
@@ -1527,6 +1608,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "set-person":
         return cmd_set_person(conn, args)
+
+    if args.command == "merge-persons":
+        return cmd_merge_persons(conn, args)
+
+    if args.command == "unmerge-persons":
+        return cmd_unmerge_person(conn, args)
 
     if args.command == "ingest":
         store.set_model(args.model_name)

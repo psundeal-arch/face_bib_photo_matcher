@@ -141,7 +141,12 @@ CREATE TABLE IF NOT EXISTS photo_bib (
 CREATE TABLE IF NOT EXISTS person (
   person_id  TEXT PRIMARY KEY,
   created_at TEXT NOT NULL,
-  status     TEXT NOT NULL DEFAULT 'active'
+  -- active | hidden | merged
+  status     TEXT NOT NULL DEFAULT 'active',
+  -- Set when somebody said this grouping and another are one person: the id
+  -- they were merged into. No face moves, so this comes back whole. See
+  -- identity_merge.py.
+  merged_into TEXT
 );
 
 CREATE TABLE IF NOT EXISTS person_face (
