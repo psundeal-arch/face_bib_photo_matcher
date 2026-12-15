@@ -68,6 +68,17 @@ SOURCE_CACHE_MAX = 24
 
 app = Flask(__name__, template_folder=str(APP_DIR / "templates"), static_folder=str(APP_DIR / "static"))
 
+# Asking for a ZIP means posting the list of photographs to pack, and Werkzeug
+# refuses a form field over half a megabyte by default. A search that matched
+# 727 photographs went over that line, and the only thing the visitor was told
+# was a page of HTML about a capacity limit. The list is now trimmed to what
+# the packer reads, but somebody with thousands of photographs would still have
+# reached it, so say the ceiling out loud -- the same 25 MB nginx already
+# allows in a request body, so this is the proxy's limit and not a second one
+# hiding behind it.
+MAX_FORM_BYTES = 25 * 1024 * 1024
+app.config["MAX_FORM_MEMORY_SIZE"] = MAX_FORM_BYTES
+
 
 @app.template_filter("duration")
 def duration(value: Any) -> str:
